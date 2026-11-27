@@ -17,9 +17,10 @@ import com.agentclientprotocol.sdk.client.AcpClient;
 import com.agentclientprotocol.sdk.error.AcpErrorCodes;
 import com.agentclientprotocol.sdk.error.AcpProtocolException;
 import com.agentclientprotocol.sdk.spec.AcpAgentSession;
+import com.agentclientprotocol.sdk.spec.AcpError;
 import com.agentclientprotocol.sdk.spec.AcpClientSession;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
-import com.agentclientprotocol.sdk.test.InMemoryTransportPair;
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
@@ -80,15 +81,15 @@ class ErrorCodePropagationTest {
 		// Start agent and initialize client
 		agent.start().subscribe();
 		Thread.sleep(100);
-		client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 		// Send prompt - should receive INVALID_PARAMS error
 		assertThatThrownBy(() -> {
 			client.prompt(new AcpSchema.PromptRequest("session-123", List.of(new AcpSchema.TextContent("test"))))
 				.block(TIMEOUT);
-		}).isInstanceOf(AcpClientSession.AcpError.class).satisfies(ex -> {
-			AcpClientSession.AcpError acpError = (AcpClientSession.AcpError) ex;
+		}).isInstanceOf(AcpError.class).satisfies(ex -> {
+			AcpError acpError = (AcpError) ex;
 			// BUG: Currently returns -32603 (INTERNAL_ERROR) instead of -32602 (INVALID_PARAMS)
 			assertThat(acpError.getCode()).as("Error code should be INVALID_PARAMS, not wrapped in INTERNAL_ERROR")
 				.isEqualTo(AcpErrorCodes.INVALID_PARAMS);
@@ -124,15 +125,15 @@ class ErrorCodePropagationTest {
 		// Start agent and initialize client
 		agent.start().subscribe();
 		Thread.sleep(100);
-		client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 		// Send prompt - should receive METHOD_NOT_FOUND error
 		assertThatThrownBy(() -> {
 			client.prompt(new AcpSchema.PromptRequest("session-123", List.of(new AcpSchema.TextContent("test"))))
 				.block(TIMEOUT);
-		}).isInstanceOf(AcpClientSession.AcpError.class).satisfies(ex -> {
-			AcpClientSession.AcpError acpError = (AcpClientSession.AcpError) ex;
+		}).isInstanceOf(AcpError.class).satisfies(ex -> {
+			AcpError acpError = (AcpError) ex;
 			assertThat(acpError.getCode()).as("Error code should be METHOD_NOT_FOUND, not wrapped in INTERNAL_ERROR")
 				.isEqualTo(AcpErrorCodes.METHOD_NOT_FOUND);
 		});
@@ -143,22 +144,22 @@ class ErrorCodePropagationTest {
 	}
 
 	/**
-	 * Test that ACP-specific error codes (like CONCURRENT_PROMPT) are preserved.
+	 * Test that ACP-specific error codes (like AUTHENTICATION_REQUIRED) are preserved.
 	 */
 	@Test
 	void acpSpecificErrorCodeIsPreserved() throws Exception {
 		transportPair = InMemoryTransportPair.create();
 
-		// Build agent that throws CAPABILITY_NOT_SUPPORTED error
+		// Build agent that throws AUTHENTICATION_REQUIRED error
 		AcpAsyncAgent agent = AcpAgent.async(transportPair.agentTransport())
 			.requestTimeout(TIMEOUT)
 			.initializeHandler(request -> Mono
 				.just(new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of())))
 			.newSessionHandler(request -> Mono.just(new AcpSchema.NewSessionResponse("session-123", null, null)))
 			.promptHandler((request, updater) -> {
-				// Throw CAPABILITY_NOT_SUPPORTED error
+				// Throw AUTHENTICATION_REQUIRED error
 				return Mono.error(
-						new AcpProtocolException(AcpErrorCodes.CAPABILITY_NOT_SUPPORTED, "Terminal not supported"));
+						new AcpProtocolException(AcpErrorCodes.AUTHENTICATION_REQUIRED, "Log in first"));
 			})
 			.build();
 
@@ -168,18 +169,18 @@ class ErrorCodePropagationTest {
 		// Start agent and initialize client
 		agent.start().subscribe();
 		Thread.sleep(100);
-		client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
-		// Send prompt - should receive CAPABILITY_NOT_SUPPORTED error
+		// Send prompt - should receive AUTHENTICATION_REQUIRED error
 		assertThatThrownBy(() -> {
 			client.prompt(new AcpSchema.PromptRequest("session-123", List.of(new AcpSchema.TextContent("test"))))
 				.block(TIMEOUT);
-		}).isInstanceOf(AcpClientSession.AcpError.class).satisfies(ex -> {
-			AcpClientSession.AcpError acpError = (AcpClientSession.AcpError) ex;
+		}).isInstanceOf(AcpError.class).satisfies(ex -> {
+			AcpError acpError = (AcpError) ex;
 			assertThat(acpError.getCode())
-				.as("Error code should be CAPABILITY_NOT_SUPPORTED, not wrapped in INTERNAL_ERROR")
-				.isEqualTo(AcpErrorCodes.CAPABILITY_NOT_SUPPORTED);
+				.as("Error code should be AUTHENTICATION_REQUIRED, not wrapped in INTERNAL_ERROR")
+				.isEqualTo(AcpErrorCodes.AUTHENTICATION_REQUIRED);
 		});
 
 		// Cleanup
@@ -196,7 +197,7 @@ class ErrorCodePropagationTest {
 		transportPair = InMemoryTransportPair.create();
 
 		AtomicReference<AcpAsyncAgent> agentRef = new AtomicReference<>();
-		AtomicReference<AcpAgentSession.AcpError> receivedError = new AtomicReference<>();
+		AtomicReference<AcpError> receivedError = new AtomicReference<>();
 		CountDownLatch errorLatch = new CountDownLatch(1);
 
 		// Build agent that will request a file read
@@ -210,7 +211,7 @@ class ErrorCodePropagationTest {
 				return agentRef.get()
 					.readTextFile(new AcpSchema.ReadTextFileRequest("session-123", "/nonexistent.txt", null, null))
 					.onErrorResume(error -> {
-						if (error instanceof AcpAgentSession.AcpError acpError) {
+						if (error instanceof AcpError acpError) {
 							receivedError.set(acpError);
 							errorLatch.countDown();
 						}
@@ -222,7 +223,10 @@ class ErrorCodePropagationTest {
 		agentRef.set(agent);
 
 		// Build client that throws INVALID_PARAMS for file reads
+		AcpSchema.FileSystemCapability fsCaps = new AcpSchema.FileSystemCapability(true, false);
+		AcpSchema.ClientCapabilities clientCaps = new AcpSchema.ClientCapabilities(fsCaps, false);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.readTextFileHandler((AcpSchema.ReadTextFileRequest request) -> {
 				// Throw INVALID_PARAMS to simulate validation error
@@ -234,9 +238,7 @@ class ErrorCodePropagationTest {
 		// Start agent and initialize
 		agent.start().subscribe();
 		Thread.sleep(100);
-		AcpSchema.FileSystemCapability fsCaps = new AcpSchema.FileSystemCapability(true, false);
-		AcpSchema.ClientCapabilities clientCaps = new AcpSchema.ClientCapabilities(fsCaps, false);
-		client.initialize(new AcpSchema.InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 		// Send prompt which triggers file read
@@ -281,15 +283,15 @@ class ErrorCodePropagationTest {
 		// Start agent and initialize client
 		agent.start().subscribe();
 		Thread.sleep(100);
-		client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 		// Send prompt - should receive INTERNAL_ERROR (this is correct behavior)
 		assertThatThrownBy(() -> {
 			client.prompt(new AcpSchema.PromptRequest("session-123", List.of(new AcpSchema.TextContent("test"))))
 				.block(TIMEOUT);
-		}).isInstanceOf(AcpClientSession.AcpError.class).satisfies(ex -> {
-			AcpClientSession.AcpError acpError = (AcpClientSession.AcpError) ex;
+		}).isInstanceOf(AcpError.class).satisfies(ex -> {
+			AcpError acpError = (AcpError) ex;
 			// This SHOULD be INTERNAL_ERROR - unexpected exceptions should be wrapped
 			assertThat(acpError.getCode()).as("Unexpected exceptions should be wrapped in INTERNAL_ERROR")
 				.isEqualTo(AcpErrorCodes.INTERNAL_ERROR);

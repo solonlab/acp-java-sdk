@@ -4,6 +4,7 @@
 
 package com.agentclientprotocol.sdk.test;
 
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -72,9 +73,7 @@ class MockAcpClientTest {
 				.promptHandler((request, updater) -> {
 					// Send update during prompt
 					return updater
-						.sendUpdate("update-session",
-								new AcpSchema.AgentMessageChunk("agent_message_chunk",
-										new AcpSchema.TextContent("Processing...")))
+						.sendSessionUpdate(new AcpSchema.AgentMessageChunk(new AcpSchema.TextContent("Processing...")))
 						.then(Mono.just(new AcpSchema.PromptResponse(AcpSchema.StopReason.END_TURN)));
 				})
 				.build();
@@ -113,8 +112,7 @@ class MockAcpClientTest {
 					.just(new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of())))
 				.newSessionHandler(request -> Mono.just(new AcpSchema.NewSessionResponse("perm-session", null, null)))
 				.promptHandler((request, updater) -> {
-					AcpSchema.ToolCallUpdate toolCall = new AcpSchema.ToolCallUpdate("tool-1", "Edit File",
-							AcpSchema.ToolKind.EDIT, AcpSchema.ToolCallStatus.PENDING, null, null, null, null);
+					AcpSchema.ToolCallUpdate toolCall = new AcpSchema.ToolCallUpdate("tool-1", "Edit File", AcpSchema.ToolKind.EDIT, AcpSchema.ToolCallStatus.PENDING);
 					List<AcpSchema.PermissionOption> options = List.of(new AcpSchema.PermissionOption("allow", "Allow",
 							AcpSchema.PermissionOptionKind.ALLOW_ONCE));
 

@@ -1,6 +1,6 @@
 ### Maven/Gradle Builds ###
 target/
-!.mvn/wrapper/maven-wrapper.jar
+.m2repo/
 !**/src/main/**/target/
 !**/src/test/**/target/
 build/
@@ -46,17 +46,26 @@ build.log
 shell.log
 derby.log
 
+### Environment Files ###
+.env
+.env.*
+**/.env
+**/.env.*
+
 ### Compiled Files ###
 *.class
 
 ### Package Files ###
 *.jar
+# The Maven wrapper jar is committed so mvnw needs no download; this must follow *.jar to win.
+!.mvn/wrapper/maven-wrapper.jar
 *.war
 *.nar
 *.ear
 *.zip
 *.tar.gz
 *.rar
+node_modules/
 
 ### Claude Code ###
 .claude/
@@ -68,7 +77,9 @@ hs_err_pid*
 replay_pid*
 
 ### Planning and Internal Documentation ###
-plans/
+plans/*
 learnings/
 
 .soloncode/
+# Conformance audit recordings stay local (session transcripts carry the judging machine's environment)
+protocol-conformance/runs/acp-v1-*/

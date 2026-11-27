@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/maven-v4_0_0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.agentclientprotocol</groupId>
+        <artifactId>acp-java-sdk</artifactId>
+        <version>0.82.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>acp-streamable-http-jetty</artifactId>
+    <packaging>jar</packaging>
+
+    <name>ACP Streamable HTTP Jetty</name>
+    <description>The SDK's own ACP listener: an embedded Jetty 12.1 server running the acp-http-servlet host, with Jetty's Jakarta WebSocket implementation, for agents served from a plain Java program</description>
+
+    <properties>
+        <!-- Coverage floors: the launcher alone (the servlet host it runs is measured in
+             acp-http-servlet). Measured line 76.4%, branch 70.0% on JDK 17, where the
+             virtual-thread pool paths cannot run, and line 85.8%, branch 86.7% on JDK 21; each
+             JDK's figures less 2 points (parent pom, JaCoCo) -->
+        <jacoco.minimum.line>0.74</jacoco.minimum.line>
+        <jacoco.minimum.branch>0.68</jacoco.minimum.branch>
+        <jacoco.jdk21.minimum.line>0.83</jacoco.jdk21.minimum.line>
+        <jacoco.jdk21.minimum.branch>0.84</jacoco.jdk21.minimum.branch>
+        <!-- JaCoCo's prepare-agent sets argLine; empty when JaCoCo is skipped. -->
+        <argLine/>
+    </properties>
+
+    <dependencies>
+        <!-- JSpecify null-marking annotations (@NullMarked packages, @Nullable) -->
+        <dependency>
+            <groupId>org.jspecify</groupId>
+            <artifactId>jspecify</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.agentclientprotocol</groupId>
+            <artifactId>acp-http-servlet</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.eclipse.jetty</groupId>
+            <artifactId>jetty-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.jetty.ee10</groupId>
+            <artifactId>jetty-ee10-servlet</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.jetty.http2</groupId>
+            <artifactId>jetty-http2-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.eclipse.jetty.ee10.websocket</groupId>
+            <artifactId>jetty-ee10-websocket-jakarta-server</artifactId>
+        </dependency>
+        <!-- The Jakarta WebSocket 2.2 API, in place of the 2.1 one Jetty's jars bring: Jetty 12.1
+             runs on it, and Tomcat 11 needs it. With 2.1 nearest, an application that also runs
+             Tomcat 11 (a Spring Boot web application with this module added) failed every
+             WebSocket send with NoSuchMethodError on SendResult(Session). Declared here, it is
+             nearer than Jetty's, so it wins without a BOM. -->
+        <dependency>
+            <groupId>jakarta.websocket</groupId>
+            <artifactId>jakarta.websocket-api</artifactId>
+            <version>${jakarta-websocket-runtime.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.websocket</groupId>
+            <artifactId>jakarta.websocket-client-api</artifactId>
+            <version>${jakarta-websocket-runtime.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.tngtech.archunit</groupId>
+            <artifactId>archunit-junit5</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.projectreactor</groupId>
+            <artifactId>reactor-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.agentclientprotocol</groupId>
+            <artifactId>acp-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+
+</project>

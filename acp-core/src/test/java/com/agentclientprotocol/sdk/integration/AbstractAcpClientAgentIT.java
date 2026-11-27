@@ -81,7 +81,7 @@ public abstract class AbstractAcpClientAgentIT {
 					return Mono.just(new AcpSchema.InitializeResponse(1,
 							new AcpSchema.AgentCapabilities(true, null, null), List.of())); // loadSession=true
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			// Build client
 			AcpAsyncClient client = AcpClient.async(clientTransport).requestTimeout(TIMEOUT).build();
@@ -92,7 +92,7 @@ public abstract class AbstractAcpClientAgentIT {
 
 			// Initialize client
 			AcpSchema.InitializeResponse response = client
-				.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities()))
+				.initialize()
 				.block(TIMEOUT);
 
 			assertThat(response).isNotNull();
@@ -124,7 +124,7 @@ public abstract class AbstractAcpClientAgentIT {
 					assertThat(request.cwd()).isEqualTo("/test/workspace");
 					return Mono.just(new AcpSchema.NewSessionResponse("session-123", null, null));
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			// Build client
 			AcpAsyncClient client = AcpClient.async(clientTransport).requestTimeout(TIMEOUT).build();
@@ -132,7 +132,7 @@ public abstract class AbstractAcpClientAgentIT {
 			// Start and initialize
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 
 			// Create session
 			AcpSchema.NewSessionResponse sessionResponse = client
@@ -143,6 +143,56 @@ public abstract class AbstractAcpClientAgentIT {
 			assertThat(sessionResponse.sessionId()).isEqualTo("session-123");
 
 			// Cleanup
+			client.closeGracefully().block(TIMEOUT);
+			agent.closeGracefully().block(TIMEOUT);
+		}
+		finally {
+			closeTransports();
+		}
+	}
+
+	@Test
+	void sessionResponsesCarryConfigOptions() throws Exception {
+		AcpClientTransport clientTransport = createClientTransport();
+		AcpAgentTransport agentTransport = createAgentTransport();
+		List<AcpSchema.SessionConfigOption> options = List.of(
+				new AcpSchema.SessionConfigSelect("model", "Model", "fast",
+						List.of(new AcpSchema.SessionConfigSelectOption("fast", "Fast"),
+								new AcpSchema.SessionConfigSelectOption("smart", "Smart"))),
+				new AcpSchema.SessionConfigBoolean("web", "Web search", true));
+
+		try {
+			AcpAsyncAgent agent = AcpAgent.async(agentTransport)
+				.requestTimeout(TIMEOUT)
+				.initializeHandler(request -> Mono.just(new AcpSchema.InitializeResponse(1,
+						new AcpSchema.AgentCapabilities(true, new AcpSchema.SessionCapabilities(null, null, Map.of()),
+								null, null, null),
+						List.of())))
+				.newSessionHandler(request -> Mono.just(new AcpSchema.NewSessionResponse("s1", null, options)))
+				.loadSessionHandler(request -> Mono.just(new AcpSchema.LoadSessionResponse(null, options)))
+				.resumeSessionHandler(request -> Mono.just(new AcpSchema.ResumeSessionResponse(null, options)))
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn()))
+				.build();
+			// ACP v1 (session-config-options.mdx:187): the boolean option reaches only a client that
+			// advertised session.configOptions.boolean; the agent SDK omits it for any other client.
+			AcpAsyncClient client = AcpClient.async(clientTransport)
+				.requestTimeout(TIMEOUT)
+				.clientCapabilities(new AcpSchema.ClientCapabilities(null, null,
+						AcpSchema.ClientSessionCapabilities.withBooleanConfigOptions(), null, null, null))
+				.build();
+			agent.start().subscribe();
+			Thread.sleep(100);
+			client.initialize().block(TIMEOUT);
+
+			var created = client.newSession(new AcpSchema.NewSessionRequest("/w", List.of())).block(TIMEOUT);
+			var loaded = client.loadSession(new AcpSchema.LoadSessionRequest("s1", "/w", List.of())).block(TIMEOUT);
+			var resumed = client.resumeSession(new AcpSchema.ResumeSessionRequest("s1", "/w", List.of()))
+				.block(TIMEOUT);
+
+			assertThat(created.configOptions()).isEqualTo(options);
+			assertThat(loaded.configOptions()).isEqualTo(options);
+			assertThat(resumed.configOptions()).isEqualTo(options);
+
 			client.closeGracefully().block(TIMEOUT);
 			agent.closeGracefully().block(TIMEOUT);
 		}
@@ -178,7 +228,7 @@ public abstract class AbstractAcpClientAgentIT {
 			// Start, initialize, and create session
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			// Send prompt
@@ -218,20 +268,16 @@ public abstract class AbstractAcpClientAgentIT {
 				.promptHandler((request, updater) -> {
 					// Send streaming updates during prompt processing
 					return updater
-						.sendUpdate("session-updates",
-								new AcpSchema.AgentThoughtChunk("agent_thought_chunk",
-										new AcpSchema.TextContent("Analyzing code...")))
-						.then(updater.sendUpdate("session-updates",
-								new AcpSchema.AgentMessageChunk("agent_message_chunk",
-										new AcpSchema.TextContent("Found the issue"))))
+						.sendSessionUpdate(new AcpSchema.AgentThoughtChunk(new AcpSchema.TextContent("Analyzing code...")))
+						.then(updater.sendSessionUpdate(new AcpSchema.AgentMessageChunk(new AcpSchema.TextContent("Found the issue"))))
 						.then(Mono.just(new AcpSchema.PromptResponse(AcpSchema.StopReason.END_TURN)));
 				})
 				.build();
 
-			// Build client with session update consumer
+			// Build client with session update handler
 			AcpAsyncClient client = AcpClient.async(clientTransport)
 				.requestTimeout(TIMEOUT)
-				.sessionUpdateConsumer(notification -> {
+				.sessionUpdateHandler(notification -> {
 					receivedUpdates.add(notification);
 					updateLatch.countDown();
 					return Mono.empty();
@@ -241,7 +287,7 @@ public abstract class AbstractAcpClientAgentIT {
 			// Start, initialize, and create session
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			// Send prompt and verify updates are received
@@ -281,8 +327,7 @@ public abstract class AbstractAcpClientAgentIT {
 						request -> Mono.just(new AcpSchema.NewSessionResponse("session-permission", null, null)))
 				.promptHandler((request, updater) -> {
 					// Request permission from client
-					AcpSchema.ToolCallUpdate toolCall = new AcpSchema.ToolCallUpdate("tool-123", "Write File",
-							AcpSchema.ToolKind.EDIT, AcpSchema.ToolCallStatus.PENDING, null, null, null, null);
+					AcpSchema.ToolCallUpdate toolCall = new AcpSchema.ToolCallUpdate("tool-123", "Write File", AcpSchema.ToolKind.EDIT, AcpSchema.ToolCallStatus.PENDING);
 					List<AcpSchema.PermissionOption> options = List.of(
 							new AcpSchema.PermissionOption("allow", "Allow", AcpSchema.PermissionOptionKind.ALLOW_ONCE),
 							new AcpSchema.PermissionOption("deny", "Deny", AcpSchema.PermissionOptionKind.REJECT_ONCE));
@@ -311,7 +356,7 @@ public abstract class AbstractAcpClientAgentIT {
 			// Start, initialize, and create session
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			// Send prompt which triggers permission request
@@ -366,7 +411,10 @@ public abstract class AbstractAcpClientAgentIT {
 			agentRef.set(agent);
 
 			// Build client with file read handler - using typed handler
+			AcpSchema.FileSystemCapability fsCaps = new AcpSchema.FileSystemCapability(true, false);
+			AcpSchema.ClientCapabilities clientCaps = new AcpSchema.ClientCapabilities(fsCaps, false);
 			AcpAsyncClient client = AcpClient.async(clientTransport)
+				.clientCapabilities(clientCaps)
 				.requestTimeout(TIMEOUT)
 				.readTextFileHandler((AcpSchema.ReadTextFileRequest request) -> {
 					assertThat(request.path()).isEqualTo("/src/Main.java");
@@ -376,11 +424,9 @@ public abstract class AbstractAcpClientAgentIT {
 
 			// Start, initialize, and create session
 			// Client must advertise file reading capability for agent to use it
-			AcpSchema.FileSystemCapability fsCaps = new AcpSchema.FileSystemCapability(true, false);
-			AcpSchema.ClientCapabilities clientCaps = new AcpSchema.ClientCapabilities(fsCaps, false);
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, clientCaps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			// Send prompt which triggers file read
@@ -411,6 +457,7 @@ public abstract class AbstractAcpClientAgentIT {
 				.requestTimeout(TIMEOUT)
 				.initializeHandler(request -> Mono
 					.just(new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of())))
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn()))
 				.build();
 
 			// Build client
@@ -419,7 +466,7 @@ public abstract class AbstractAcpClientAgentIT {
 			// Start and initialize
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 
 			// Graceful shutdown should complete without error
 			client.closeGracefully().block(TIMEOUT);
@@ -451,7 +498,7 @@ public abstract class AbstractAcpClientAgentIT {
 					cancelLatch.countDown();
 					return Mono.empty();
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			// Build client
 			AcpAsyncClient client = AcpClient.async(clientTransport).requestTimeout(TIMEOUT).build();
@@ -459,7 +506,7 @@ public abstract class AbstractAcpClientAgentIT {
 			// Start, initialize, create session
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			// Send cancel notification
@@ -485,15 +532,13 @@ public abstract class AbstractAcpClientAgentIT {
 		try {
 			AcpAsyncAgent agent = AcpAgent.async(agentTransport)
 				.requestTimeout(TIMEOUT)
-				.initializeHandler(request -> Mono
-					.just(new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of())))
 				.newSessionHandler(
 						request -> Mono.just(new AcpSchema.NewSessionResponse("session-original", null, null)))
 				.forkSessionHandler(request -> {
 					assertThat(request.sessionId()).isEqualTo("session-original");
-					return Mono.just(new AcpSchema.ForkSessionResponse("session-forked", null, null));
+					return Mono.just(new AcpSchema.ForkSessionResponse("session-forked", null));
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			AcpAsyncClient client = AcpClient.async(clientTransport)
 				.requestTimeout(TIMEOUT)
@@ -501,7 +546,7 @@ public abstract class AbstractAcpClientAgentIT {
 
 			agent.start().subscribe();
 			Thread.sleep(100);
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			AcpSchema.ForkSessionResponse forkResp = client
@@ -559,7 +604,11 @@ public abstract class AbstractAcpClientAgentIT {
 			agentRef.set(agent);
 
 			// Build client with elicitation handler that accepts with "fast"
+			var caps = new AcpSchema.ClientCapabilities(
+					new AcpSchema.FileSystemCapability(), false,
+					null, null, AcpSchema.ElicitationCapabilities.formOnly(), null);
 			AcpAsyncClient client = AcpClient.async(clientTransport)
+				.clientCapabilities(caps)
 				.requestTimeout(TIMEOUT)
 				.createElicitationHandler(elicitRequest -> {
 					assertThat(elicitRequest.mode()).isEqualTo("form");
@@ -576,10 +625,7 @@ public abstract class AbstractAcpClientAgentIT {
 			Thread.sleep(100);
 
 			// Advertise elicitation capability
-			var caps = new AcpSchema.ClientCapabilities(
-					new AcpSchema.FileSystemCapability(), false,
-					new AcpSchema.ElicitationCapabilities(), null);
-			client.initialize(new AcpSchema.InitializeRequest(1, caps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 
 			// Send prompt which triggers elicitation
@@ -632,7 +678,11 @@ public abstract class AbstractAcpClientAgentIT {
 			agentRef.set(agent);
 
 			// Client declines the form
+			var caps = new AcpSchema.ClientCapabilities(
+					new AcpSchema.FileSystemCapability(), false,
+					null, null, AcpSchema.ElicitationCapabilities.formOnly(), null);
 			AcpAsyncClient client = AcpClient.async(clientTransport)
+				.clientCapabilities(caps)
 				.requestTimeout(TIMEOUT)
 				.createElicitationHandler(req ->
 					Mono.just(AcpSchema.CreateElicitationResponse.decline()))
@@ -640,10 +690,7 @@ public abstract class AbstractAcpClientAgentIT {
 
 			agent.start().subscribe();
 			Thread.sleep(100);
-			var caps = new AcpSchema.ClientCapabilities(
-					new AcpSchema.FileSystemCapability(), false,
-					new AcpSchema.ElicitationCapabilities(), null);
-			client.initialize(new AcpSchema.InitializeRequest(1, caps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new AcpSchema.PromptRequest("session-decline",
 					List.of(new AcpSchema.TextContent("test")))).block(TIMEOUT);
@@ -692,7 +739,11 @@ public abstract class AbstractAcpClientAgentIT {
 			agentRef.set(agent);
 
 			// Client cancels the form
+			var caps = new AcpSchema.ClientCapabilities(
+					new AcpSchema.FileSystemCapability(), false,
+					null, null, AcpSchema.ElicitationCapabilities.formOnly(), null);
 			AcpAsyncClient client = AcpClient.async(clientTransport)
+				.clientCapabilities(caps)
 				.requestTimeout(TIMEOUT)
 				.createElicitationHandler(req ->
 					Mono.just(AcpSchema.CreateElicitationResponse.cancel()))
@@ -700,10 +751,7 @@ public abstract class AbstractAcpClientAgentIT {
 
 			agent.start().subscribe();
 			Thread.sleep(100);
-			var caps = new AcpSchema.ClientCapabilities(
-					new AcpSchema.FileSystemCapability(), false,
-					new AcpSchema.ElicitationCapabilities(), null);
-			client.initialize(new AcpSchema.InitializeRequest(1, caps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new AcpSchema.NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new AcpSchema.PromptRequest("session-cancel",
 					List.of(new AcpSchema.TextContent("test")))).block(TIMEOUT);

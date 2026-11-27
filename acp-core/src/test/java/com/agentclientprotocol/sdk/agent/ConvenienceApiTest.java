@@ -4,6 +4,7 @@
 
 package com.agentclientprotocol.sdk.agent;
 
+import java.lang.reflect.RecordComponent;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -21,10 +22,11 @@ import com.agentclientprotocol.sdk.spec.AcpSchema.AgentThoughtChunk;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ClientCapabilities;
 import com.agentclientprotocol.sdk.spec.AcpSchema.CreateTerminalResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.FileSystemCapability;
-import com.agentclientprotocol.sdk.spec.AcpSchema.InitializeRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.InitializeResponse;
+import com.agentclientprotocol.sdk.spec.AcpSchema.KillTerminalCommandResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.NewSessionRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.NewSessionResponse;
+import com.agentclientprotocol.sdk.spec.AcpSchema.PermissionCancelled;
 import com.agentclientprotocol.sdk.spec.AcpSchema.PermissionSelected;
 import com.agentclientprotocol.sdk.spec.AcpSchema.PromptRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.PromptResponse;
@@ -37,7 +39,7 @@ import com.agentclientprotocol.sdk.spec.AcpSchema.TerminalOutputResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.TextContent;
 import com.agentclientprotocol.sdk.spec.AcpSchema.WaitForTerminalExitResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.WriteTextFileResponse;
-import com.agentclientprotocol.sdk.test.InMemoryTransportPair;
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -93,7 +95,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("test-session-123", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -124,7 +126,7 @@ class ConvenienceApiTest {
 
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
 			.requestTimeout(TIMEOUT)
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				receivedUpdates.add(notification);
 				latch.countDown();
 				return Mono.empty();
@@ -134,7 +136,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("msg-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -165,7 +167,7 @@ class ConvenienceApiTest {
 
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
 			.requestTimeout(TIMEOUT)
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				receivedUpdates.add(notification);
 				latch.countDown();
 				return Mono.empty();
@@ -175,7 +177,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("msgid-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -207,7 +209,7 @@ class ConvenienceApiTest {
 
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
 			.requestTimeout(TIMEOUT)
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				receivedUpdates.add(notification);
 				latch.countDown();
 				return Mono.empty();
@@ -217,7 +219,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("thought-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -250,7 +252,10 @@ class ConvenienceApiTest {
 			})
 			.build();
 
+		FileSystemCapability fsCaps = new FileSystemCapability(true, false);
+		ClientCapabilities clientCaps = new ClientCapabilities(fsCaps, false);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.readTextFileHandler(req -> {
 				assertThat(req.path()).isEqualTo("/path/to/file.txt");
@@ -261,9 +266,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		FileSystemCapability fsCaps = new FileSystemCapability(true, false);
-		ClientCapabilities clientCaps = new ClientCapabilities(fsCaps, false);
-		client.initialize(new InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("file-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -288,7 +291,10 @@ class ConvenienceApiTest {
 			})
 			.build();
 
+		FileSystemCapability fsCaps = new FileSystemCapability(false, true);
+		ClientCapabilities clientCaps = new ClientCapabilities(fsCaps, false);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.writeTextFileHandler(req -> {
 				writtenPath.set(req.path());
@@ -300,9 +306,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		FileSystemCapability fsCaps = new FileSystemCapability(false, true);
-		ClientCapabilities clientCaps = new ClientCapabilities(fsCaps, false);
-		client.initialize(new InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("write-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -328,7 +332,10 @@ class ConvenienceApiTest {
 			})
 			.build();
 
+		FileSystemCapability fsCaps = new FileSystemCapability(true, false);
+		ClientCapabilities clientCaps = new ClientCapabilities(fsCaps, false);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.readTextFileHandler(req -> Mono.error(new RuntimeException("File not found")))
 			.build();
@@ -336,9 +343,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		FileSystemCapability fsCaps = new FileSystemCapability(true, false);
-		ClientCapabilities clientCaps = new ClientCapabilities(fsCaps, false);
-		client.initialize(new InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("try-read-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -378,7 +383,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("perm-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -411,7 +416,7 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("deny-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -430,7 +435,7 @@ class ConvenienceApiTest {
 			.initializeHandler(req -> InitializeResponse.ok())
 			.newSessionHandler(req -> new NewSessionResponse("choice-session", null, null))
 			.promptHandler((request, context) -> {
-				String choice = context.askChoice("How to proceed?", "Overwrite", "Skip", "Cancel");
+				String choice = context.askChoice("How to proceed?", "Overwrite", "Skip", "Cancel").orElseThrow();
 				choiceResult.set(choice);
 				return PromptResponse.endTurn();
 			})
@@ -452,11 +457,45 @@ class ConvenienceApiTest {
 		agent.start();
 		Thread.sleep(100);
 
-		client.initialize(new InitializeRequest(1, new ClientCapabilities())).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("choice-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
 		assertThat(choiceResult.get()).isEqualTo("Skip");
+
+		client.closeGracefully().block(TIMEOUT);
+		agent.closeGracefully();
+	}
+
+	@Test
+	void askChoiceIsEmptyWhenCancelled() throws Exception {
+		// A cancelled choice used to fail the prompt with a NullPointerException: the
+		// async askChoice mapped the cancellation to null inside Mono.map.
+		AtomicReference<Object> choiceResult = new AtomicReference<>();
+
+		AcpSyncAgent agent = AcpAgent.sync(transportPair.agentTransport())
+			.requestTimeout(TIMEOUT)
+			.initializeHandler(req -> InitializeResponse.ok())
+			.newSessionHandler(req -> new NewSessionResponse("cancel-choice-session", null, null))
+			.promptHandler((request, context) -> {
+				choiceResult.set(context.askChoice("How to proceed?", "Overwrite", "Skip"));
+				return PromptResponse.endTurn();
+			})
+			.build();
+
+		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.requestTimeout(TIMEOUT)
+			.requestPermissionHandler(req -> Mono.just(new RequestPermissionResponse(new PermissionCancelled())))
+			.build();
+
+		agent.start();
+		Thread.sleep(100);
+
+		client.initialize().block(TIMEOUT);
+		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
+		client.prompt(new PromptRequest("cancel-choice-session", List.of(new TextContent("test")))).block(TIMEOUT);
+
+		assertThat(choiceResult.get()).isEqualTo(java.util.Optional.empty());
 
 		client.closeGracefully().block(TIMEOUT);
 		agent.closeGracefully();
@@ -481,7 +520,9 @@ class ConvenienceApiTest {
 			})
 			.build();
 
+		ClientCapabilities clientCaps = new ClientCapabilities(null, true);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.createTerminalHandler(req -> {
 				assertThat(req.command()).isEqualTo("echo");
@@ -497,13 +538,13 @@ class ConvenienceApiTest {
 				return Mono.just(new TerminalOutputResponse("hello\n", false, null));
 			})
 			.releaseTerminalHandler(req -> Mono.just(new ReleaseTerminalResponse()))
+			.killTerminalHandler(req -> Mono.just(new KillTerminalCommandResponse()))
 			.build();
 
 		agent.start();
 		Thread.sleep(100);
 
-		ClientCapabilities clientCaps = new ClientCapabilities(null, true);
-		client.initialize(new InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("exec-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -511,6 +552,49 @@ class ConvenienceApiTest {
 		assertThat(cmdResult.get().output()).isEqualTo("hello\n");
 		assertThat(cmdResult.get().exitCode()).isEqualTo(0);
 		assertThat(cmdResult.get().success()).isTrue();
+
+		client.closeGracefully().block(TIMEOUT);
+		agent.closeGracefully();
+	}
+
+	@Test
+	void executeReportsACommandKilledBySignal() throws Exception {
+		// A command killed by a signal has no exit code; execute() used to unbox the
+		// absent exit code and fail the prompt with a NullPointerException.
+		AtomicReference<Object> cmdResult = new AtomicReference<>();
+
+		AcpSyncAgent agent = AcpAgent.sync(transportPair.agentTransport())
+			.requestTimeout(TIMEOUT)
+			.initializeHandler(req -> InitializeResponse.ok())
+			.newSessionHandler(req -> new NewSessionResponse("signal-session", null, null))
+			.promptHandler((request, context) -> {
+				cmdResult.set(context.execute("sleep", "100"));
+				return PromptResponse.endTurn();
+			})
+			.build();
+
+		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(new ClientCapabilities(null, true))
+			.requestTimeout(TIMEOUT)
+			.createTerminalHandler(req -> Mono.just(new CreateTerminalResponse("term-killed")))
+			.waitForTerminalExitHandler(req -> Mono.just(new WaitForTerminalExitResponse(null, "SIGKILL")))
+			.terminalOutputHandler(req -> Mono.just(new TerminalOutputResponse("", false, null)))
+			.releaseTerminalHandler(req -> Mono.just(new ReleaseTerminalResponse()))
+			.killTerminalHandler(req -> Mono.just(new KillTerminalCommandResponse()))
+			.build();
+
+		agent.start();
+		Thread.sleep(100);
+
+		client.initialize().block(TIMEOUT);
+		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
+		client.prompt(new PromptRequest("signal-session", List.of(new TextContent("test")))).block(TIMEOUT);
+
+		assertThat(cmdResult.get()).isInstanceOf(CommandResult.class);
+		CommandResult result = (CommandResult) cmdResult.get();
+		assertThat(result.exitCode()).isNull();
+		assertThat(result.signal()).isEqualTo("SIGKILL");
+		assertThat(result.success()).isFalse();
 
 		client.closeGracefully().block(TIMEOUT);
 		agent.closeGracefully();
@@ -531,7 +615,9 @@ class ConvenienceApiTest {
 			})
 			.build();
 
+		ClientCapabilities clientCaps = new ClientCapabilities(null, true);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.createTerminalHandler(req -> {
 				capturedCwd.set(req.cwd());
@@ -540,13 +626,13 @@ class ConvenienceApiTest {
 			.waitForTerminalExitHandler(req -> Mono.just(new WaitForTerminalExitResponse(0, null)))
 			.terminalOutputHandler(req -> Mono.just(new TerminalOutputResponse("", false, null)))
 			.releaseTerminalHandler(req -> Mono.just(new ReleaseTerminalResponse()))
+			.killTerminalHandler(req -> Mono.just(new KillTerminalCommandResponse()))
 			.build();
 
 		agent.start();
 		Thread.sleep(100);
 
-		ClientCapabilities clientCaps = new ClientCapabilities(null, true);
-		client.initialize(new InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("cmd-session", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -575,7 +661,9 @@ class ConvenienceApiTest {
 			})
 			.build();
 
+		ClientCapabilities clientCaps = new ClientCapabilities(null, true);
 		AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+			.clientCapabilities(clientCaps)
 			.requestTimeout(TIMEOUT)
 			.createTerminalHandler(req -> Mono.just(new CreateTerminalResponse("term-rel")))
 			.waitForTerminalExitHandler(req -> Mono.just(new WaitForTerminalExitResponse(0, null)))
@@ -587,13 +675,13 @@ class ConvenienceApiTest {
 				}
 				return Mono.just(new ReleaseTerminalResponse());
 			})
+			.killTerminalHandler(req -> Mono.just(new KillTerminalCommandResponse()))
 			.build();
 
 		agent.start();
 		Thread.sleep(100);
 
-		ClientCapabilities clientCaps = new ClientCapabilities(null, true);
-		client.initialize(new InitializeRequest(1, clientCaps)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("release-test", List.of(new TextContent("test")))).block(TIMEOUT);
 
@@ -613,12 +701,6 @@ class ConvenienceApiTest {
 	@Test
 	void promptResponseEndTurnCreatesCorrectResponse() {
 		PromptResponse response = PromptResponse.endTurn();
-		assertThat(response.stopReason()).isEqualTo(StopReason.END_TURN);
-	}
-
-	@Test
-	void promptResponseTextCreatesEndTurnResponse() {
-		PromptResponse response = PromptResponse.text("Hello");
 		assertThat(response.stopReason()).isEqualTo(StopReason.END_TURN);
 	}
 
@@ -653,7 +735,7 @@ class ConvenienceApiTest {
 		assertThat(cmd.executable()).isEqualTo("git");
 		assertThat(cmd.args()).containsExactly("status", "-s");
 		assertThat(cmd.cwd()).isNull();
-		assertThat(cmd.env()).isNull();
+		assertThat(cmd.env()).isEmpty();
 	}
 
 	@Test
@@ -668,18 +750,26 @@ class ConvenienceApiTest {
 
 		assertThat(withEnv).isNotSameAs(original);
 		assertThat(withEnv.env()).containsEntry("DEBUG", "true");
-		assertThat(original.env()).isNull();
+		assertThat(original.env()).isEmpty();
 	}
 
 	@Test
 	void commandResultSuccessReturnsCorrectly() {
 		CommandResult success = new CommandResult("output", 0);
 		CommandResult failure = new CommandResult("error", 1);
-		CommandResult timedOut = new CommandResult("partial", 0, true);
+		CommandResult killed = new CommandResult("partial", null, "SIGKILL");
 
 		assertThat(success.success()).isTrue();
 		assertThat(failure.success()).isFalse();
-		assertThat(timedOut.success()).isFalse();
+		assertThat(killed.success()).isFalse();
+	}
+
+	@Test
+	void commandResultCarriesOnlyWhatTheTerminalReports() {
+		// execute() has no timeout (neither Command nor terminal/wait_for_exit has one), so a
+		// timedOut flag could never be set; the result carries what the client reports.
+		assertThat(CommandResult.class.getRecordComponents()).extracting(RecordComponent::getName)
+			.containsExactly("output", "exitCode", "signal", "truncated");
 	}
 
 }

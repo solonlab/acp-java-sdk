@@ -76,7 +76,6 @@ class AcpSchemaSerializationTest {
 	}
 
 	@Test
-	@SuppressWarnings("removal") // asserts on the deprecated-for-removal models field
 	void newSessionResponseSerialization() throws IOException {
 		AcpSchema.NewSessionResponse response = AcpTestFixtures.createNewSessionResponse();
 
@@ -87,7 +86,6 @@ class AcpSchemaSerializationTest {
 
 		assertThat(deserialized.sessionId()).isEqualTo("test-session-id");
 		assertThat(deserialized.modes()).isNotNull();
-		assertThat(deserialized.models()).isNotNull();
 	}
 
 	@Test
@@ -111,6 +109,42 @@ class AcpSchemaSerializationTest {
 		});
 
 		assertThat(deserialized.stopReason()).isEqualTo(AcpSchema.StopReason.END_TURN);
+	}
+
+	@Test
+	void cancelNotificationPreservesMetadata() throws IOException {
+		String json = """
+				{"sessionId":"sess-1","_meta":{"alta":{"sessionGroupAri":"ari:cloud:identity::user/test"}}}
+				""";
+		AcpSchema.CancelNotification notification = jsonMapper.readValue(json,
+				new TypeRef<AcpSchema.CancelNotification>() {
+				});
+
+		String serialized = jsonMapper.writeValueAsString(notification);
+
+		assertThat(notification.sessionId()).isEqualTo("sess-1");
+		assertThat(serialized).contains("\"_meta\":", "\"sessionGroupAri\":\"ari:cloud:identity::user/test\"");
+	}
+
+	@Test
+	void legacyCancelNotificationOmitsMetadata() throws IOException {
+		String json = jsonMapper.writeValueAsString(new AcpSchema.CancelNotification("sess-1"));
+
+		assertThat(json).isEqualTo("{\"sessionId\":\"sess-1\"}");
+	}
+
+	@Test
+	void cancelNotificationCanIncludeMetadata() throws IOException {
+		Map<String, Object> metadata = Map.of("alta", Map.of("sessionGroupAri", "ari:cloud:identity::user/test"));
+		AcpSchema.CancelNotification notification = new AcpSchema.CancelNotification("sess-1", metadata);
+
+		String json = jsonMapper.writeValueAsString(notification);
+		AcpSchema.CancelNotification deserialized = jsonMapper.readValue(json,
+				new TypeRef<AcpSchema.CancelNotification>() {
+				});
+
+		assertThat(deserialized.sessionId()).isEqualTo("sess-1");
+		assertThat(deserialized.meta()).isEqualTo(metadata);
 	}
 
 	// ---------------------------
@@ -271,21 +305,6 @@ class AcpSchemaSerializationTest {
 		assertThat(deserialized.availableModes().get(0).id()).isEqualTo("code");
 	}
 
-	@Test
-	@SuppressWarnings("removal") // exercises the deprecated-for-removal SessionModelState
-	void sessionModelStateSerialization() throws IOException {
-		AcpSchema.SessionModelState state = AcpTestFixtures.createSessionModelState();
-
-		String json = jsonMapper.writeValueAsString(state);
-		AcpSchema.SessionModelState deserialized = jsonMapper.readValue(json,
-				new TypeRef<AcpSchema.SessionModelState>() {
-				});
-
-		assertThat(deserialized.currentModelId()).isEqualTo("test-model");
-		assertThat(deserialized.availableModels()).hasSize(1);
-		assertThat(deserialized.availableModels().get(0).modelId()).isEqualTo("test-model");
-	}
-
 	// ---------------------------
 	// _meta Field Serialization Tests
 	// ---------------------------
@@ -382,8 +401,7 @@ class AcpSchemaSerializationTest {
 
 	@Test
 	void messageChunkWithMessageIdSerialization() throws IOException {
-		AcpSchema.AgentMessageChunk update = new AcpSchema.AgentMessageChunk("agent_message_chunk",
-				new AcpSchema.TextContent("Hello"), "msg-42");
+		AcpSchema.AgentMessageChunk update = new AcpSchema.AgentMessageChunk(new AcpSchema.TextContent("Hello"), "msg-42");
 
 		String json = jsonMapper.writeValueAsString(update);
 		assertThat(json).contains("\"messageId\":\"msg-42\"");
@@ -397,8 +415,7 @@ class AcpSchemaSerializationTest {
 
 	@Test
 	void messageChunkWithoutMessageIdOmitsField() throws IOException {
-		AcpSchema.AgentMessageChunk update = new AcpSchema.AgentMessageChunk("agent_message_chunk",
-				new AcpSchema.TextContent("Hello"));
+		AcpSchema.AgentMessageChunk update = new AcpSchema.AgentMessageChunk(new AcpSchema.TextContent("Hello"));
 
 		String json = jsonMapper.writeValueAsString(update);
 		assertThat(json).doesNotContain("messageId");
@@ -476,7 +493,7 @@ class AcpSchemaSerializationTest {
 
 		assertThat(deserialized.providers()).hasSize(1);
 		AcpSchema.ProviderInfo p = deserialized.providers().get(0);
-		assertThat(p.id()).isEqualTo("openai");
+		assertThat(p.providerId()).isEqualTo("openai");
 		assertThat(p.supported()).containsExactly("openai", "azure");
 		assertThat(p.required()).isFalse();
 		assertThat(p.current().baseUrl()).isEqualTo("https://api.openai.com/v1");
@@ -488,16 +505,50 @@ class AcpSchemaSerializationTest {
 				"https://api.anthropic.com", Map.of("x-api-version", "2026-01-01"));
 
 		String json = jsonMapper.writeValueAsString(request);
-		assertThat(json).contains("\"id\":\"main\"").contains("\"apiType\":\"anthropic\"").contains("\"headers\"");
+		assertThat(json).contains("\"providerId\":\"main\"").contains("\"apiType\":\"anthropic\"").contains("\"headers\"");
 
 		AcpSchema.SetProviderRequest deserialized = jsonMapper.readValue(json,
 				new TypeRef<AcpSchema.SetProviderRequest>() {
 				});
 
-		assertThat(deserialized.id()).isEqualTo("main");
+		assertThat(deserialized.providerId()).isEqualTo("main");
 		assertThat(deserialized.apiType()).isEqualTo("anthropic");
 		assertThat(deserialized.baseUrl()).isEqualTo("https://api.anthropic.com");
 		assertThat(deserialized.headers()).containsEntry("x-api-version", "2026-01-01");
+	}
+
+	// The unstable schema (schema.unstable.json) names the provider identifier "providerId" in
+	// ProviderInfo, SetProviderRequest and DisableProviderRequest, and requires it.
+
+	@Test
+	void providerInfoRoundTripsTheSchemaShape() throws IOException {
+		String json = "{\"providerId\":\"openai\",\"supported\":[\"openai\",\"azure\"],\"required\":false,"
+				+ "\"current\":{\"apiType\":\"openai\",\"baseUrl\":\"https://api.openai.com/v1\"}}";
+		var expected = new AcpSchema.ProviderInfo("openai", List.of("openai", "azure"), false,
+				new AcpSchema.ProviderCurrentConfig("openai", "https://api.openai.com/v1"));
+
+		assertThat(jsonMapper.readValue(json, AcpSchema.ProviderInfo.class)).isEqualTo(expected);
+		assertThat(jsonMapper.writeValueAsString(expected)).isEqualTo(json);
+	}
+
+	@Test
+	void setProviderRequestRoundTripsTheSchemaShape() throws IOException {
+		String json = "{\"providerId\":\"main\",\"apiType\":\"anthropic\",\"baseUrl\":\"https://api.anthropic.com\","
+				+ "\"headers\":{\"x-api-version\":\"2026-01-01\"}}";
+		var expected = new AcpSchema.SetProviderRequest("main", "anthropic", "https://api.anthropic.com",
+				Map.of("x-api-version", "2026-01-01"));
+
+		assertThat(jsonMapper.readValue(json, AcpSchema.SetProviderRequest.class)).isEqualTo(expected);
+		assertThat(jsonMapper.writeValueAsString(expected)).isEqualTo(json);
+	}
+
+	@Test
+	void disableProviderRequestRoundTripsTheSchemaShape() throws IOException {
+		String json = "{\"providerId\":\"openai\"}";
+		var expected = new AcpSchema.DisableProviderRequest("openai");
+
+		assertThat(jsonMapper.readValue(json, AcpSchema.DisableProviderRequest.class)).isEqualTo(expected);
+		assertThat(jsonMapper.writeValueAsString(expected)).isEqualTo(json);
 	}
 
 	// ---------------------------
@@ -539,13 +590,13 @@ class AcpSchemaSerializationTest {
 		// All 5 property types should round-trip correctly
 		Map<String, AcpSchema.ElicitationPropertySchema> props = Map.of(
 				"text", new AcpSchema.StringPropertySchema("string", "Name", null, "default", null, null,
-						null, null, null, null),
+						null, null, null, null, null),
 				"count", new AcpSchema.IntegerPropertySchema("integer", "Count", null, 5L, 1L, 100L),
 				"ratio", new AcpSchema.NumberPropertySchema("number", "Ratio", null, 0.5, 0.0, 1.0),
 				"agree", new AcpSchema.BooleanPropertySchema("boolean", "Agree?", null, false),
 				"tags", new AcpSchema.MultiSelectPropertySchema("array", "Tags", null, null,
 						new AcpSchema.UntitledMultiSelectItems("string", List.of("a", "b", "c")),
-						null, null));
+						null, null, null));
 
 		var schema = new AcpSchema.ElicitationSchema("object", props, null, null, null);
 		String json = jsonMapper.writeValueAsString(schema);
@@ -638,7 +689,7 @@ class AcpSchemaSerializationTest {
 		assertThat(deserialized).isInstanceOf(AcpSchema.SessionConfigSelect.class);
 		AcpSchema.SessionConfigSelect asSelect = (AcpSchema.SessionConfigSelect) deserialized;
 		assertThat(asSelect.currentValue()).isEqualTo("code");
-		assertThat(asSelect.options()).hasSize(2);
+		assertThat(asSelect.options().allOptions()).hasSize(2);
 	}
 
 	@Test
@@ -672,8 +723,7 @@ class AcpSchemaSerializationTest {
 
 	@Test
 	void configOptionUpdateAsSessionUpdate() throws IOException {
-		var update = new AcpSchema.ConfigOptionUpdate("config_option_update",
-				List.of(new AcpSchema.SessionConfigSelect("mode", "Mode", "code",
+		var update = new AcpSchema.ConfigOptionUpdate(List.of(new AcpSchema.SessionConfigSelect("mode", "Mode", "code",
 						List.of(new AcpSchema.SessionConfigSelectOption("code", "Code")))));
 
 		String json = jsonMapper.writeValueAsString(update);
@@ -688,7 +738,7 @@ class AcpSchemaSerializationTest {
 	void elicitationCapabilitiesOnClientCapabilities() throws IOException {
 		var caps = new AcpSchema.ClientCapabilities(
 				new AcpSchema.FileSystemCapability(true, true), true,
-				new AcpSchema.ElicitationCapabilities(), null);
+				null, null, AcpSchema.ElicitationCapabilities.formOnly(), null);
 
 		String json = jsonMapper.writeValueAsString(caps);
 		assertThat(json).contains("\"elicitation\"");

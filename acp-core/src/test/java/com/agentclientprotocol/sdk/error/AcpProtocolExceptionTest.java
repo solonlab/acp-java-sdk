@@ -18,7 +18,7 @@ class AcpProtocolExceptionTest {
 	void constructFromJsonRpcError() {
 		AcpSchema.JSONRPCError error = new AcpSchema.JSONRPCError(-32601, "Method not found", "session/unknown");
 
-		AcpProtocolException exception = new AcpProtocolException(error);
+		AcpProtocolException exception = error.toException();
 
 		assertThat(exception.getCode()).isEqualTo(-32601);
 		assertThat(exception.getMessage()).contains("-32601");
@@ -28,11 +28,11 @@ class AcpProtocolExceptionTest {
 
 	@Test
 	void constructWithCodeAndMessage() {
-		AcpProtocolException exception = new AcpProtocolException(AcpErrorCodes.CONCURRENT_PROMPT,
+		AcpProtocolException exception = new AcpProtocolException(AcpErrorCodes.INVALID_REQUEST,
 				"Already processing");
 
-		assertThat(exception.getCode()).isEqualTo(-32000);
-		assertThat(exception.getMessage()).contains("-32000");
+		assertThat(exception.getCode()).isEqualTo(-32600);
+		assertThat(exception.getMessage()).contains("-32600");
 		assertThat(exception.getMessage()).contains("Already processing");
 		assertThat(exception.getData()).isNull();
 	}
@@ -52,11 +52,28 @@ class AcpProtocolExceptionTest {
 		AcpProtocolException exception = new AcpProtocolException(AcpErrorCodes.INTERNAL_ERROR, "Unexpected failure",
 				null);
 
-		AcpSchema.JSONRPCError error = exception.toJsonRpcError();
+		AcpSchema.JSONRPCError error = AcpSchema.JSONRPCError.from(exception);
 
 		assertThat(error.code()).isEqualTo(-32603);
 		assertThat(error.message()).contains("Unexpected failure");
 		assertThat(error.data()).isNull();
+	}
+
+	/**
+	 * The wire message is the plain message, the code travels in {@code code}; the Java
+	 * exception's own message keeps the code for logs. A received error passed on keeps its
+	 * message unchanged.
+	 */
+	@Test
+	void theWireMessageCarriesNoCode() {
+		AcpProtocolException exception = new AcpProtocolException(AcpErrorCodes.INVALID_PARAMS,
+				"unknown directive: #nope");
+
+		assertThat(AcpSchema.JSONRPCError.from(exception).message()).isEqualTo("unknown directive: #nope");
+		assertThat(exception.getErrorMessage()).isEqualTo("unknown directive: #nope");
+		assertThat(exception.getMessage()).isEqualTo("[-32602] unknown directive: #nope");
+		AcpSchema.JSONRPCError received = new AcpSchema.JSONRPCError(-32601, "Method not found", null);
+		assertThat(AcpSchema.JSONRPCError.from(received.toException())).isEqualTo(received);
 	}
 
 	@Test
@@ -69,12 +86,12 @@ class AcpProtocolExceptionTest {
 	}
 
 	@Test
-	void isConcurrentPromptReturnsTrueForCorrectCode() {
-		AcpProtocolException concurrent = new AcpProtocolException(AcpErrorCodes.CONCURRENT_PROMPT, "Already running");
+	void isAuthenticationRequiredReturnsTrueForCorrectCode() {
+		AcpProtocolException authRequired = new AcpProtocolException(-32000, "Log in first");
 		AcpProtocolException otherError = new AcpProtocolException(AcpErrorCodes.INTERNAL_ERROR, "Internal error");
 
-		assertThat(concurrent.isConcurrentPrompt()).isTrue();
-		assertThat(otherError.isConcurrentPrompt()).isFalse();
+		assertThat(authRequired.isAuthenticationRequired()).isTrue();
+		assertThat(otherError.isAuthenticationRequired()).isFalse();
 	}
 
 	@Test

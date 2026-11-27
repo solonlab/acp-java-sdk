@@ -17,7 +17,7 @@ import com.agentclientprotocol.sdk.agent.AcpSyncAgent;
 import com.agentclientprotocol.sdk.client.AcpClient;
 import com.agentclientprotocol.sdk.client.AcpSyncClient;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
-import com.agentclientprotocol.sdk.test.InMemoryTransportPair;
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -120,6 +120,7 @@ class CleanShutdownIT {
 			.requestTimeout(Duration.ofSeconds(5))
 			.initializeHandler(request ->
 				new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of()))
+			.promptHandler((request, context) -> AcpSchema.PromptResponse.endTurn())
 			.build();
 
 		// Track whether await() returned
@@ -130,7 +131,7 @@ class CleanShutdownIT {
 		Thread agentThread = new Thread(() -> {
 			agent.start();
 			agentStarted.countDown();
-			agent.await(); // Should block until transport closes
+			agent.awaitTermination(); // Should block until transport closes
 			awaitReturned.set(true);
 		});
 		agentThread.setDaemon(true);
@@ -172,6 +173,7 @@ class CleanShutdownIT {
 			.requestTimeout(Duration.ofSeconds(5))
 			.initializeHandler(request ->
 				new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of()))
+			.promptHandler((request, context) -> AcpSchema.PromptResponse.endTurn())
 			.build();
 
 		// Track whether run() returned
@@ -208,8 +210,17 @@ class CleanShutdownIT {
 	private Set<String> getAcpThreadNames() {
 		return Thread.getAllStackTraces().keySet().stream()
 			.map(Thread::getName)
-			.filter(name -> name.startsWith("acp-"))
+			.filter(name -> name.startsWith("acp-") && !isSharedJvmTimer(name))
 			.collect(Collectors.toSet());
+	}
+
+	/**
+	 * The one thread the SDK keeps for the life of the JVM: the shared request-timeout timer
+	 * ({@code AcpSchedulers.timeouts()}), a daemon that serves every session and is never
+	 * disposed. It appears on first use and is not a per-session leak.
+	 */
+	private static boolean isSharedJvmTimer(String name) {
+		return "acp-timeout".equals(name);
 	}
 
 }

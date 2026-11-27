@@ -37,6 +37,33 @@ class SchedulerBestPracticesTest {
 
 	private static final Path SOURCE_ROOT = Paths.get("src/main/java");
 
+	/** The repository root: this test runs with the acp-core module as its working directory. */
+	private static final Path REPO_ROOT = Paths.get("..").toAbsolutePath().normalize();
+
+	/**
+	 * Every module's production sources, not only acp-core's. The HTTP transport module
+	 * once used the global boundedElastic scheduler unnoticed because only acp-core was
+	 * scanned.
+	 */
+	private static Stream<Path> productionSources() throws IOException {
+		List<Path> roots = new ArrayList<>();
+		try (Stream<Path> modules = Files.list(REPO_ROOT)) {
+			modules.filter(Files::isDirectory)
+				// protocol-conformance is the standalone audit tier, outside the reactor and its rules
+				.filter(module -> !module.getFileName().toString().equals("protocol-conformance"))
+				.map(module -> module.resolve("src/main/java"))
+				.filter(Files::isDirectory)
+				.forEach(roots::add);
+		}
+		List<Path> files = new ArrayList<>();
+		for (Path root : roots) {
+			try (Stream<Path> paths = Files.walk(root)) {
+				paths.filter(Files::isRegularFile).forEach(files::add);
+			}
+		}
+		return files.stream();
+	}
+
 	/**
 	 * Detects usage of global {@code Schedulers.boundedElastic()} in production code.
 	 *
@@ -64,7 +91,7 @@ class SchedulerBestPracticesTest {
 		// Pattern to detect Schedulers.boundedElastic() usage in actual code (not comments)
 		Pattern pattern = Pattern.compile("Schedulers\\.boundedElastic\\(\\)");
 
-		try (Stream<Path> paths = Files.walk(SOURCE_ROOT)) {
+		try (Stream<Path> paths = productionSources()) {
 			paths.filter(Files::isRegularFile)
 				.filter(p -> p.toString().endsWith(".java"))
 				.forEach(path -> {
@@ -111,7 +138,7 @@ class SchedulerBestPracticesTest {
 		// Pattern to detect Schedulers.parallel() usage
 		Pattern pattern = Pattern.compile("Schedulers\\.parallel\\(\\)");
 
-		try (Stream<Path> paths = Files.walk(SOURCE_ROOT)) {
+		try (Stream<Path> paths = productionSources()) {
 			paths.filter(Files::isRegularFile)
 				.filter(p -> p.toString().endsWith(".java"))
 				.forEach(path -> {
@@ -155,7 +182,7 @@ class SchedulerBestPracticesTest {
 		Pattern cachedPool = Pattern.compile(
 				"Executors\\.newCachedThreadPool\\(\\s*\\)");
 
-		try (Stream<Path> paths = Files.walk(SOURCE_ROOT)) {
+		try (Stream<Path> paths = productionSources()) {
 			paths.filter(Files::isRegularFile)
 				.filter(p -> p.toString().endsWith(".java"))
 				.forEach(path -> {
@@ -192,34 +219,19 @@ class SchedulerBestPracticesTest {
 	}
 
 	/**
-	 * Verifies that AcpClient defines a library-owned scheduler with daemon threads.
-	 *
-	 * <p>This positive test ensures the SYNC_HANDLER_SCHEDULER is properly configured.
+	 * Verifies that the sync client's default handler pool is library-owned and uses daemon
+	 * threads.
 	 */
 	@Test
 	void acpClientHasDaemonScheduler() throws IOException {
-		Path acpClientPath = SOURCE_ROOT.resolve(
-				"com/agentclientprotocol/sdk/client/AcpClient.java");
+		Path holder = SOURCE_ROOT.resolve("com/agentclientprotocol/sdk/client/SyncHandlerScheduler.java");
 
-		assertThat(acpClientPath)
-			.describedAs("AcpClient.java should exist")
-			.exists();
+		assertThat(holder).describedAs("client/SyncHandlerScheduler.java should exist").exists();
 
-		String content = Files.readString(acpClientPath);
+		String content = Files.readString(holder);
 
-		// Verify SYNC_HANDLER_SCHEDULER is defined
-		assertThat(content)
-			.describedAs("AcpClient should define SYNC_HANDLER_SCHEDULER")
-			.contains("SYNC_HANDLER_SCHEDULER");
-
-		// Verify daemon thread configuration
-		assertThat(content)
-			.describedAs("SYNC_HANDLER_SCHEDULER should use daemon threads")
-			.contains("setDaemon(true)");
-
-		// Verify it uses fromExecutorService (library-owned)
-		assertThat(content)
-			.describedAs("SYNC_HANDLER_SCHEDULER should use Schedulers.fromExecutorService")
+		assertThat(content).describedAs("the default pool should use daemon threads").contains("setDaemon(true)");
+		assertThat(content).describedAs("the default pool should use Schedulers.fromExecutorService")
 			.contains("Schedulers.fromExecutorService");
 	}
 
@@ -283,7 +295,7 @@ class SchedulerBestPracticesTest {
 		// Pattern: .delayElements(something) without scheduler
 		Pattern delayElements = Pattern.compile("\\.delayElements\\([^,)]+\\)");
 
-		try (Stream<Path> paths = Files.walk(SOURCE_ROOT)) {
+		try (Stream<Path> paths = productionSources()) {
 			paths.filter(Files::isRegularFile)
 				.filter(p -> p.toString().endsWith(".java"))
 				.forEach(path -> {
@@ -357,7 +369,7 @@ class SchedulerBestPracticesTest {
 	 * <li>Configure the underlying API with a custom executor (e.g., HttpClient.newBuilder().executor(...))</li>
 	 * </ul>
 	 *
-	 * <p>Note: WebSocket transports are excluded because they configure HttpClient with a custom
+	 * <p>Note: the WebSocket client transport is excluded because it configures HttpClient with a custom
 	 * executor (acp-ws-client daemon threads), so their CompletableFutures don't use ForkJoinPool.
 	 */
 	@Test
@@ -368,13 +380,12 @@ class SchedulerBestPracticesTest {
 		Pattern pattern = Pattern.compile("Mono\\.fromFuture\\(");
 
 		// Files that are known to use properly configured executors (not ForkJoinPool.commonPool)
-		// WebSocket transports configure HttpClient with custom executor, so they're safe
+		// The WebSocket client transport configures HttpClient with a custom executor, so it's safe
 		List<String> excludedFiles = List.of(
-			"WebSocketAcpClientTransport.java",
-			"WebSocketAcpAgentTransport.java"
+			"WebSocketAcpClientTransport.java"
 		);
 
-		try (Stream<Path> paths = Files.walk(SOURCE_ROOT)) {
+		try (Stream<Path> paths = productionSources()) {
 			paths.filter(Files::isRegularFile)
 				.filter(p -> p.toString().endsWith(".java"))
 				.filter(p -> excludedFiles.stream().noneMatch(exc -> p.toString().endsWith(exc)))
@@ -428,7 +439,7 @@ class SchedulerBestPracticesTest {
 	 * Returns the path relative to SOURCE_ROOT for cleaner output.
 	 */
 	private String relativePath(Path path) {
-		return SOURCE_ROOT.relativize(path).toString();
+		return REPO_ROOT.relativize(path.toAbsolutePath().normalize()).toString();
 	}
 
 }

@@ -1,0 +1,22 @@
+{
+  "typescript-sdk": {
+    "url": "https://github.com/agentclientprotocol/typescript-sdk.git",
+    "ref": "74c78331901d950ac39b347169a27b8cb4a04807",
+    "build": "npm ci --no-audit --no-fund && npm run build"
+  },
+  "rust-sdk": {
+    "url": "https://github.com/agentclientprotocol/rust-sdk.git",
+    "ref": "e75d6f19fabb97d389fd471e89b093bbb50ba547",
+    "build": "cargo fetch"
+  },
+  "python-sdk": {
+    "url": "https://github.com/agentclientprotocol/python-sdk.git",
+    "ref": "6e9f70666c52fe39a950fdd7353c47a07b956af6",
+    "build": "rm -rf .venv && python3 -m venv .venv && .venv/bin/pip install --quiet --disable-pip-version-check -c ../../../programs/python/constraints.txt -e '.[http]' 'hypercorn==0.18.0'"
+  },
+  "kotlin-sdk": {
+    "url": "https://github.com/agentclientprotocol/kotlin-sdk.git",
+    "ref": "f85869365937b1d0cd9ba262218f369972b76624",
+    "build": "./gradlew --quiet help"
+  }
+}

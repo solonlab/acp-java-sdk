@@ -9,9 +9,8 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.agentclientprotocol.sdk.json.AcpJsonMapper;
+import com.agentclientprotocol.sdk.json.JsonTree;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import org.junit.jupiter.api.Test;
 
@@ -26,7 +25,6 @@ class SessionManagementTest {
 
 	private final AcpJsonMapper jsonMapper = AcpJsonMapper.createDefault();
 
-	private final ObjectMapper objectMapper = new ObjectMapper();
 
 	// ---------------------------
 	// Helper Methods
@@ -123,6 +121,41 @@ class SessionManagementTest {
 		assertThat(result.modes().availableModes()).hasSize(2);
 	}
 
+	/** configOptions as the v1.9.1 schema puts it on new, load and resume responses. */
+	private static final String CONFIG_OPTIONS = """
+			"configOptions":[{"type":"select","id":"model","name":"Model","category":"model",\
+			"currentValue":"fast","options":[{"value":"fast","name":"Fast"}]},\
+			{"type":"boolean","id":"web","name":"Web search","currentValue":false}]""";
+
+	@Test
+	void sessionResponsesReadAndWriteConfigOptions() throws IOException {
+		var map = new TypeRef<java.util.Map<String, Object>>() {
+		};
+		String created = "{\"sessionId\":\"s1\"," + CONFIG_OPTIONS + "}";
+		String loaded = "{" + CONFIG_OPTIONS + "}";
+
+		var newResponse = jsonMapper.readValue(created, AcpSchema.NewSessionResponse.class);
+		var loadResponse = jsonMapper.readValue(loaded, AcpSchema.LoadSessionResponse.class);
+		var resumeResponse = jsonMapper.readValue(loaded, AcpSchema.ResumeSessionResponse.class);
+
+		var expected = List.of(
+				new AcpSchema.SessionConfigSelect("select", "model", "Model", null, "model", "fast",
+						AcpSchema.SessionConfigSelectOptions.ungrouped(List.of(new AcpSchema.SessionConfigSelectOption("fast", "Fast"))), null),
+				new AcpSchema.SessionConfigBoolean("web", "Web search", false));
+		assertThat(newResponse.configOptions()).isEqualTo(expected);
+		assertThat(loadResponse.configOptions()).isEqualTo(expected);
+		assertThat(resumeResponse.configOptions()).isEqualTo(expected);
+		assertThat(jsonMapper.readValue(jsonMapper.writeValueAsString(newResponse), map))
+			.isEqualTo(jsonMapper.readValue(created, map));
+		assertThat(jsonMapper.readValue(jsonMapper.writeValueAsString(loadResponse), map))
+			.isEqualTo(jsonMapper.readValue(loaded, map));
+		assertThat(jsonMapper.readValue(jsonMapper.writeValueAsString(resumeResponse), map))
+			.isEqualTo(jsonMapper.readValue(loaded, map));
+		assertThat(new AcpSchema.LoadSessionResponse(null).configOptions()).isNull();
+		assertThat(new AcpSchema.ResumeSessionResponse(null).configOptions()).isNull();
+		assertThat(new AcpSchema.NewSessionResponse("s", null).configOptions()).isNull();
+	}
+
 	// ---------------------------
 	// SetSessionModeRequest Tests
 	// ---------------------------
@@ -203,7 +236,7 @@ class SessionManagementTest {
 		AcpSchema.SessionModeState modeState = new AcpSchema.SessionModeState("architect", modes);
 
 		String json = jsonMapper.writeValueAsString(modeState);
-		JsonNode node = objectMapper.readTree(json);
+		JsonTree node = JsonTree.parse(jsonMapper, json);
 
 		assertThat(node.get("currentModeId").asText()).isEqualTo("architect");
 		assertThat(node.get("availableModes").isArray()).isTrue();
@@ -215,7 +248,7 @@ class SessionManagementTest {
 		AcpSchema.SessionMode mode = new AcpSchema.SessionMode("custom", "Custom Mode", null);
 
 		String json = jsonMapper.writeValueAsString(mode);
-		JsonNode node = objectMapper.readTree(json);
+		JsonTree node = JsonTree.parse(jsonMapper, json);
 
 		assertThat(node.get("id").asText()).isEqualTo("custom");
 		assertThat(node.get("name").asText()).isEqualTo("Custom Mode");
@@ -242,7 +275,7 @@ class SessionManagementTest {
 
 	@Test
 	void currentModeUpdateRoundTrip() throws IOException {
-		AcpSchema.CurrentModeUpdate original = new AcpSchema.CurrentModeUpdate("current_mode_update", "code");
+		AcpSchema.CurrentModeUpdate original = new AcpSchema.CurrentModeUpdate("code");
 
 		String json = jsonMapper.writeValueAsString(original);
 		AcpSchema.SessionUpdate result = jsonMapper.readValue(json, new TypeRef<AcpSchema.SessionUpdate>() {
@@ -263,11 +296,11 @@ class SessionManagementTest {
 		AcpSchema.LoadSessionResponse response = new AcpSchema.LoadSessionResponse(null, null);
 
 		String json = jsonMapper.writeValueAsString(response);
-		JsonNode node = objectMapper.readTree(json);
+		JsonTree node = JsonTree.parse(jsonMapper, json);
 
 		// Null fields should not be serialized
 		assertThat(node.has("modes")).isFalse();
-		assertThat(node.has("models")).isFalse();
+		assertThat(node.has("_meta")).isFalse();
 	}
 
 	@Test

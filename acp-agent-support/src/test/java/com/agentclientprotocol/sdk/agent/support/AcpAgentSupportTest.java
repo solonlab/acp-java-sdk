@@ -6,10 +6,16 @@ package com.agentclientprotocol.sdk.agent.support;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.agentclientprotocol.sdk.agent.PromptContext;
 import com.agentclientprotocol.sdk.agent.SyncPromptContext;
 import com.agentclientprotocol.sdk.annotation.AcpAgent;
+import com.agentclientprotocol.sdk.annotation.Authenticate;
 import com.agentclientprotocol.sdk.annotation.Cancel;
 import com.agentclientprotocol.sdk.annotation.CloseSession;
 import com.agentclientprotocol.sdk.annotation.DeleteSession;
@@ -23,9 +29,11 @@ import com.agentclientprotocol.sdk.annotation.SetProvider;
 import com.agentclientprotocol.sdk.annotation.Prompt;
 import com.agentclientprotocol.sdk.annotation.ResumeSession;
 import com.agentclientprotocol.sdk.annotation.SetSessionMode;
-import com.agentclientprotocol.sdk.annotation.SetSessionModel;
 import com.agentclientprotocol.sdk.client.AcpAsyncClient;
 import com.agentclientprotocol.sdk.client.AcpClient;
+import com.agentclientprotocol.sdk.spec.AcpSchema.AgentMessageChunk;
+import com.agentclientprotocol.sdk.spec.AcpSchema.AuthenticateRequest;
+import com.agentclientprotocol.sdk.spec.AcpSchema.AuthenticateResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.CancelNotification;
 import com.agentclientprotocol.sdk.spec.AcpSchema.CloseSessionRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.CloseSessionResponse;
@@ -49,27 +57,32 @@ import com.agentclientprotocol.sdk.spec.AcpSchema.ProviderInfo;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ResumeSessionRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ResumeSessionResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.SessionInfo;
+import com.agentclientprotocol.sdk.spec.AcpSchema.SessionNotification;
 import com.agentclientprotocol.sdk.spec.AcpSchema.SetProviderRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.SetProviderResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.SetSessionModeRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.SetSessionModeResponse;
-import com.agentclientprotocol.sdk.spec.AcpSchema.SetSessionModelRequest;
-import com.agentclientprotocol.sdk.spec.AcpSchema.SetSessionModelResponse;
+import com.agentclientprotocol.sdk.spec.AcpSchema.StopReason;
 import com.agentclientprotocol.sdk.spec.AcpSchema.TextContent;
-import com.agentclientprotocol.sdk.test.InMemoryTransportPair;
+import com.agentclientprotocol.sdk.agent.support.interceptor.AcpInterceptor;
+import com.agentclientprotocol.sdk.agent.support.invocation.AcpInvocationContext;
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
+
+import reactor.core.publisher.Mono;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests for {@link AcpAgentSupport}.
  */
 class AcpAgentSupportTest {
 
-	private static final Duration TIMEOUT = Duration.ofSeconds(5);
+	private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
 	private InMemoryTransportPair transportPair;
 
@@ -109,7 +122,7 @@ class AcpAgentSupportTest {
 				.build();
 
 		// Initialize
-		InitializeResponse initResp = client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		InitializeResponse initResp = client.initialize().block(TIMEOUT);
 		assertThat(initResp.protocolVersion()).isEqualTo(1);
 
 		// New session
@@ -146,7 +159,8 @@ class AcpAgentSupportTest {
 			PromptResponse prompt(PromptRequest req, SyncPromptContext ctx) {
 				receivedPrompt.set(req.prompt().get(0).toString());
 				receivedSessionId.set(ctx.getSessionId());
-				return PromptResponse.text("Got it!");
+				ctx.sendMessage("Got it!");
+				return PromptResponse.endTurn();
 			}
 
 		}
@@ -163,7 +177,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.prompt(new PromptRequest("capture-session", List.of(new TextContent("Test message")))).block(TIMEOUT);
 
@@ -171,8 +185,12 @@ class AcpAgentSupportTest {
 		assertThat(receivedPrompt.get()).contains("Test message");
 	}
 
+	/**
+	 * A {@code @Prompt} method's String is the agent's reply: the client receives it as an
+	 * agent message chunk of the turn, then the turn ends.
+	 */
 	@Test
-	void stringReturnValueConvertedToPromptResponse() throws Exception {
+	void aStringReturnedByAPromptMethodReachesTheClientAsAMessageChunk() throws Exception {
 		@AcpAgent
 		class StringReturningAgent {
 
@@ -188,7 +206,7 @@ class AcpAgentSupportTest {
 
 			@Prompt
 			String prompt(PromptRequest req) {
-				return "Hello from String!";
+				return "hello";
 			}
 
 		}
@@ -199,19 +217,27 @@ class AcpAgentSupportTest {
 				.build();
 
 		agentSupport.start();
-		Thread.sleep(100);
 
+		List<SessionNotification> updates = new CopyOnWriteArrayList<>();
 		client = AcpClient.async(transportPair.clientTransport())
 				.requestTimeout(TIMEOUT)
+				.sessionUpdateHandler(notification -> {
+					updates.add(notification);
+					return Mono.empty();
+				})
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		PromptResponse resp = client.prompt(new PromptRequest("string-session", List.of(new TextContent("test"))))
 				.block(TIMEOUT);
 
-		// String should be converted to PromptResponse with END_TURN
-		assertThat(resp.stopReason()).isNotNull();
+		assertThat(resp.stopReason()).isEqualTo(StopReason.END_TURN);
+		assertThat(updates).singleElement().satisfies(notification -> {
+			assertThat(notification.sessionId()).isEqualTo("string-session");
+			assertThat(notification.update()).isInstanceOfSatisfying(AgentMessageChunk.class,
+					chunk -> assertThat(chunk.content()).isEqualTo(new TextContent("hello")));
+		});
 	}
 
 	@Test
@@ -252,7 +278,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		PromptResponse resp = client.prompt(new PromptRequest("void-session", List.of(new TextContent("test"))))
 				.block(TIMEOUT);
@@ -279,6 +305,11 @@ class AcpAgentSupportTest {
 				return new LoadSessionResponse(null, null);
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new LoadSessionAgent())
@@ -293,12 +324,205 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		LoadSessionResponse resp = client.loadSession(new LoadSessionRequest("existing-session", "/workspace", List.of()))
 				.block(TIMEOUT);
 
 		assertThat(loadedSessionId.get()).isEqualTo("existing-session");
 		assertThat(resp).isNotNull();
+	}
+
+	@Test
+	void requestHandlerWithoutResultIsRejectedWhenBuilt() {
+		// A void handler for a request used to produce no JSON-RPC response at all, then an
+		// error at every call. It is now rejected when the agent is built.
+		@AcpAgent
+		class VoidSetModeAgent {
+
+			@SetSessionMode
+			void setMode(SetSessionModeRequest req) {
+			}
+
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
+		}
+
+		assertThatThrownBy(() -> AcpAgentSupport.create(new VoidSetModeAgent())
+			.transport(transportPair.agentTransport())
+			.build()).isInstanceOf(IllegalStateException.class)
+			.hasMessageContaining("setMode")
+			.hasMessageContaining("void")
+			.hasMessageContaining(SetSessionModeResponse.class.getSimpleName());
+	}
+
+	@Test
+	void handlerReturningWrongTypeIsRejectedWhenBuilt() {
+		// A handler whose result is not the method's response type used to fail at every call.
+		@AcpAgent
+		class WrongTypeSetModeAgent {
+
+			@SetSessionMode
+			String setMode(SetSessionModeRequest req) {
+				return "code";
+			}
+
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
+		}
+
+		assertThatThrownBy(() -> AcpAgentSupport.create(new WrongTypeSetModeAgent())
+			.transport(transportPair.agentTransport())
+			.build()).isInstanceOf(IllegalStateException.class)
+			.hasMessageContaining("setMode")
+			.hasMessageContaining("String")
+			.hasMessageContaining(SetSessionModeResponse.class.getSimpleName());
+	}
+
+	@Test
+	void requestVetoedByInterceptorAnswersWithError() throws Exception {
+		// A preInvoke veto on a request used to produce no JSON-RPC response at all.
+		AcpInterceptor vetoSetMode = new AcpInterceptor() {
+			@Override
+			public boolean preInvoke(AcpInvocationContext context) {
+				return !"session/set_mode".equals(context.getAcpMethod());
+			}
+		};
+
+		@AcpAgent
+		class SetModeAgent {
+
+			@Initialize
+			InitializeResponse init() {
+				return InitializeResponse.ok();
+			}
+
+			@NewSession
+			NewSessionResponse newSession() {
+				return new NewSessionResponse("s", null, null);
+			}
+
+			@SetSessionMode
+			SetSessionModeResponse setMode(SetSessionModeRequest req) {
+				return new SetSessionModeResponse();
+			}
+
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
+		}
+
+		agentSupport = AcpAgentSupport.create(new SetModeAgent())
+				.transport(transportPair.agentTransport())
+				.requestTimeout(TIMEOUT)
+				.interceptor(vetoSetMode)
+				.build();
+		agentSupport.start();
+		Thread.sleep(100);
+
+		client = AcpClient.async(transportPair.clientTransport()).requestTimeout(TIMEOUT).build();
+		client.initialize().block(TIMEOUT);
+
+		assertThatThrownBy(() -> client.setSessionMode(new SetSessionModeRequest("s", "code")).block(TIMEOUT))
+			.hasMessageContaining("produced no response");
+	}
+
+	@Test
+	void afterCompletionRunsExactlyOncePerInvocationOnEveryPath() throws Exception {
+		// A veto (or a preInvoke failure) used to run afterCompletion twice: inside
+		// applyPreInvoke and again from the invocation's finally block.
+		Map<String, AtomicInteger> completions = new ConcurrentHashMap<>();
+		AcpInterceptor counting = new AcpInterceptor() {
+			@Override
+			public int getOrder() {
+				return 0;
+			}
+
+			@Override
+			public void afterCompletion(AcpInvocationContext context, Throwable ex) {
+				completions.computeIfAbsent(context.getAcpMethod(), m -> new AtomicInteger()).incrementAndGet();
+			}
+		};
+		AcpInterceptor vetoOrFail = new AcpInterceptor() {
+			@Override
+			public int getOrder() {
+				return 1;
+			}
+
+			@Override
+			public boolean preInvoke(AcpInvocationContext context) {
+				if ("session/close".equals(context.getAcpMethod())) {
+					throw new IllegalStateException("preInvoke failed");
+				}
+				return !"session/set_mode".equals(context.getAcpMethod());
+			}
+		};
+
+		@AcpAgent
+		class LifecycleAgent {
+
+			@Initialize
+			InitializeResponse init() {
+				return InitializeResponse.ok();
+			}
+
+			@NewSession
+			NewSessionResponse newSession() {
+				return new NewSessionResponse("s", null, null);
+			}
+
+			@LoadSession
+			LoadSessionResponse load(LoadSessionRequest req) {
+				throw new IllegalStateException("handler failed");
+			}
+
+			@SetSessionMode
+			SetSessionModeResponse setMode(SetSessionModeRequest req) {
+				return new SetSessionModeResponse();
+			}
+
+			@CloseSession
+			CloseSessionResponse close(CloseSessionRequest req) {
+				return new CloseSessionResponse();
+			}
+
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
+		}
+
+		agentSupport = AcpAgentSupport.create(new LifecycleAgent())
+				.transport(transportPair.agentTransport())
+				.requestTimeout(TIMEOUT)
+				.interceptor(counting)
+				.interceptor(vetoOrFail)
+				.build();
+		agentSupport.start();
+		Thread.sleep(100);
+
+		client = AcpClient.async(transportPair.clientTransport()).requestTimeout(TIMEOUT).build();
+		client.initialize().block(TIMEOUT);
+
+		client.newSession(new NewSessionRequest("/", List.of())).block(TIMEOUT);
+		assertThatThrownBy(() -> client.loadSession(new LoadSessionRequest("s", "/", List.of())).block(TIMEOUT))
+			.hasMessage("Internal error");
+		assertThatThrownBy(() -> client.setSessionMode(new SetSessionModeRequest("s", "code")).block(TIMEOUT))
+			.hasMessageContaining("produced no response");
+		assertThatThrownBy(() -> client.closeSession(new CloseSessionRequest("s")).block(TIMEOUT))
+			.hasMessage("Internal error");
+
+		assertThat(completions).containsOnlyKeys("initialize", "session/new", "session/load", "session/set_mode",
+				"session/close");
+		assertThat(completions.values()).allSatisfy(count -> assertThat(count.get()).isEqualTo(1));
 	}
 
 	@Test
@@ -324,6 +548,11 @@ class AcpAgentSupportTest {
 				return new SetSessionModeResponse();
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new SetModeAgent())
@@ -338,56 +567,11 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.setSessionMode(new SetSessionModeRequest("mode-session", "code-review")).block(TIMEOUT);
 
 		assertThat(receivedModeId.get()).isEqualTo("code-review");
-	}
-
-	@Test
-	@SuppressWarnings("removal") // exercises the deprecated-for-removal session/set_model handler
-	void setSessionModelHandlerInvoked() throws Exception {
-		AtomicReference<String> receivedModelId = new AtomicReference<>();
-
-		@AcpAgent
-		class SetModelAgent {
-
-			@Initialize
-			InitializeResponse init() {
-				return InitializeResponse.ok();
-			}
-
-			@NewSession
-			NewSessionResponse newSession() {
-				return new NewSessionResponse("model-session", null, null);
-			}
-
-			@SetSessionModel
-			SetSessionModelResponse setModel(SetSessionModelRequest req) {
-				receivedModelId.set(req.modelId());
-				return new SetSessionModelResponse();
-			}
-
-		}
-
-		agentSupport = AcpAgentSupport.create(new SetModelAgent())
-				.transport(transportPair.agentTransport())
-				.requestTimeout(TIMEOUT)
-				.build();
-
-		agentSupport.start();
-		Thread.sleep(100);
-
-		client = AcpClient.async(transportPair.clientTransport())
-				.requestTimeout(TIMEOUT)
-				.build();
-
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
-		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
-		client.setSessionModel(new SetSessionModelRequest("model-session", "gpt-4")).block(TIMEOUT);
-
-		assertThat(receivedModelId.get()).isEqualTo("gpt-4");
 	}
 
 	@Test
@@ -412,6 +596,11 @@ class AcpAgentSupportTest {
 				cancelledSessionId.set(notification.sessionId());
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new CancelAgent())
@@ -426,7 +615,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 		client.cancel(new CancelNotification("cancel-session")).block(TIMEOUT);
 
@@ -455,6 +644,11 @@ class AcpAgentSupportTest {
 						List.of(new SessionInfo("session-1", "/workspace")));
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new ListSessionsAgent())
@@ -469,7 +663,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		ListSessionsResponse resp = client.listSessions(new ListSessionsRequest("/workspace"))
 				.block(TIMEOUT);
 
@@ -497,6 +691,11 @@ class AcpAgentSupportTest {
 				return new CloseSessionResponse();
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new CloseSessionAgent())
@@ -511,11 +710,100 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		CloseSessionResponse resp = client.closeSession(new CloseSessionRequest("session-to-close"))
 				.block(TIMEOUT);
 
 		assertThat(closedSessionId.get()).isEqualTo("session-to-close");
+		assertThat(resp).isNotNull();
+	}
+
+	@Test
+	void promptHandlerTakingAsyncPromptContextIsInvoked() throws Exception {
+		// PromptContextResolver accepted a PromptContext parameter, but only the sync context
+		// was ever supplied, so the call failed with an ArgumentResolutionException.
+		AtomicReference<String> receivedSessionId = new AtomicReference<>();
+		List<String> updates = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+		@AcpAgent
+		class AsyncContextAgent {
+
+			@NewSession
+			NewSessionResponse newSession() {
+				return new NewSessionResponse("async-context-session", null, null);
+			}
+
+			@Prompt
+			Mono<PromptResponse> prompt(PromptRequest req, PromptContext ctx) {
+				receivedSessionId.set(ctx.getSessionId());
+				return ctx.sendMessage("from the async context").then(Mono.just(PromptResponse.endTurn()));
+			}
+
+		}
+
+		agentSupport = AcpAgentSupport.create(new AsyncContextAgent())
+				.transport(transportPair.agentTransport())
+				.requestTimeout(TIMEOUT)
+				.build();
+
+		agentSupport.start();
+		Thread.sleep(100);
+
+		client = AcpClient.async(transportPair.clientTransport())
+				.requestTimeout(TIMEOUT)
+				.sessionUpdateHandler(notification -> {
+					updates.add(notification.update().toString());
+					return Mono.empty();
+				})
+				.build();
+
+		client.initialize().block(TIMEOUT);
+		client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
+		PromptResponse resp = client
+				.prompt(new PromptRequest("async-context-session", List.of(new TextContent("Hi"))))
+				.block(TIMEOUT);
+
+		assertThat(resp.stopReason()).isEqualTo(PromptResponse.endTurn().stopReason());
+		assertThat(receivedSessionId.get()).isEqualTo("async-context-session");
+		assertThat(updates).anySatisfy(update -> assertThat(update).contains("from the async context"));
+	}
+
+	@Test
+	void authenticateHandlerInvoked() throws Exception {
+		AtomicReference<String> methodId = new AtomicReference<>();
+
+		@AcpAgent
+		class AuthenticateAgent {
+
+			@Authenticate
+			AuthenticateResponse authenticate(AuthenticateRequest req) {
+				methodId.set(req.methodId());
+				return new AuthenticateResponse();
+			}
+
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
+		}
+
+		agentSupport = AcpAgentSupport.create(new AuthenticateAgent())
+				.transport(transportPair.agentTransport())
+				.requestTimeout(TIMEOUT)
+				.build();
+
+		agentSupport.start();
+		Thread.sleep(100);
+
+		client = AcpClient.async(transportPair.clientTransport())
+				.requestTimeout(TIMEOUT)
+				.build();
+
+		client.initialize().block(TIMEOUT);
+		AuthenticateResponse resp = client.authenticate(new AuthenticateRequest("api-key")).block(TIMEOUT);
+
+		assertThat(methodId.get()).isEqualTo("api-key");
 		assertThat(resp).isNotNull();
 	}
 
@@ -537,6 +825,11 @@ class AcpAgentSupportTest {
 				return new LogoutResponse();
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new LogoutAgent())
@@ -551,7 +844,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		LogoutResponse resp = client.logout(new LogoutRequest()).block(TIMEOUT);
 
 		assertThat(loggedOut.get()).isTrue();
@@ -576,6 +869,11 @@ class AcpAgentSupportTest {
 				return new DeleteSessionResponse();
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new DeleteSessionAgent())
@@ -590,7 +888,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		DeleteSessionResponse resp = client.deleteSession(new DeleteSessionRequest("session-to-delete"))
 				.block(TIMEOUT);
 
@@ -613,6 +911,11 @@ class AcpAgentSupportTest {
 				return new ListProvidersResponse(List.of(new ProviderInfo("openai", List.of("openai"), false, null)));
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new ListProvidersAgent())
@@ -627,12 +930,12 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		ListProvidersResponse resp = client.listProviders(new ListProvidersRequest()).block(TIMEOUT);
 
 		assertThat(resp).isNotNull();
 		assertThat(resp.providers()).hasSize(1);
-		assertThat(resp.providers().get(0).id()).isEqualTo("openai");
+		assertThat(resp.providers().get(0).providerId()).isEqualTo("openai");
 	}
 
 	@Test
@@ -650,9 +953,14 @@ class AcpAgentSupportTest {
 
 			@SetProvider
 			SetProviderResponse setProvider(SetProviderRequest req) {
-				configuredId.set(req.id());
+				configuredId.set(req.providerId());
 				configuredBaseUrl.set(req.baseUrl());
 				return new SetProviderResponse();
+			}
+
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
 			}
 
 		}
@@ -669,7 +977,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		SetProviderResponse resp = client
 				.setProvider(new SetProviderRequest("main", "anthropic", "https://api.anthropic.com"))
 				.block(TIMEOUT);
@@ -697,6 +1005,11 @@ class AcpAgentSupportTest {
 				return new ResumeSessionResponse(null, null);
 			}
 
+			@Prompt
+			PromptResponse prompt() {
+				return PromptResponse.endTurn();
+			}
+
 		}
 
 		agentSupport = AcpAgentSupport.create(new ResumeSessionAgent())
@@ -711,7 +1024,7 @@ class AcpAgentSupportTest {
 				.requestTimeout(TIMEOUT)
 				.build();
 
-		client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+		client.initialize().block(TIMEOUT);
 		ResumeSessionResponse resp = client
 				.resumeSession(new ResumeSessionRequest("existing-session", "/workspace", List.of()))
 				.block(TIMEOUT);

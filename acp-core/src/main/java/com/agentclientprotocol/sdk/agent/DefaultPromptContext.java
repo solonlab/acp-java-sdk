@@ -6,9 +6,14 @@ package com.agentclientprotocol.sdk.agent;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import com.agentclientprotocol.sdk.capabilities.NegotiatedCapabilities;
+import com.agentclientprotocol.sdk.error.AcpErrorCodes;
+import com.agentclientprotocol.sdk.spec.AcpError;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
 import com.agentclientprotocol.sdk.spec.AcpSchema.AgentMessageChunk;
 import com.agentclientprotocol.sdk.spec.AcpSchema.AgentThoughtChunk;
@@ -22,11 +27,16 @@ import com.agentclientprotocol.sdk.spec.AcpSchema.ReleaseTerminalRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.RequestPermissionRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.TerminalOutputRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.TextContent;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCall;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCallStatus;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCallUpdate;
+import com.agentclientprotocol.sdk.spec.AcpSchema.ToolCallUpdateNotification;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ToolKind;
 import com.agentclientprotocol.sdk.spec.AcpSchema.WaitForTerminalExitRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.WriteTextFileRequest;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 
 /**
@@ -42,9 +52,19 @@ import reactor.core.publisher.Mono;
  */
 class DefaultPromptContext implements PromptContext {
 
+	private static final Logger logger = LoggerFactory.getLogger(DefaultPromptContext.class);
+
 	private final AcpAsyncAgent agent;
 
 	private final String sessionId;
+
+	private final PromptCancellations.Signal cancellation;
+
+	/** The protocol calls, through the agent. */
+	private final SessionClient client;
+
+	/** Whether this context's prompt has been answered: its updates are then dropped. */
+	private final BooleanSupplier answered;
 
 	/**
 	 * Creates a new prompt context wrapping the given agent.
@@ -54,6 +74,11 @@ class DefaultPromptContext implements PromptContext {
 	DefaultPromptContext(AcpAsyncAgent agent, String sessionId) {
 		this.agent = agent;
 		this.sessionId = sessionId;
+		this.client = new DefaultSessionClient(agent);
+		this.cancellation = (agent instanceof DefaultAcpAsyncAgent running) ? running.promptSignal(sessionId)
+				: new PromptCancellations.Signal();
+		this.answered = (agent instanceof DefaultAcpAsyncAgent running) ? running.promptAnswered(sessionId)
+				: () -> false;
 	}
 
 	// ========================================================================
@@ -61,65 +86,40 @@ class DefaultPromptContext implements PromptContext {
 	// ========================================================================
 
 	@Override
-	public Mono<Void> sendUpdate(String sessionId, AcpSchema.SessionUpdate update) {
-		return agent.sendSessionUpdate(sessionId, update);
+	public Mono<Void> sendSessionUpdate(AcpSchema.SessionUpdate update) {
+		return Mono.defer(() -> {
+			if (this.answered.getAsBoolean()) {
+				// ACP: a prompt's session/update notifications must precede its answer.
+				logger.debug("Dropped a {} update for session {}: its prompt has been answered",
+						update.getClass().getSimpleName(), sessionId);
+				return Mono.empty();
+			}
+			return agent.sendSessionUpdate(sessionId, update);
+		});
 	}
 
 	@Override
-	public Mono<AcpSchema.ReadTextFileResponse> readTextFile(AcpSchema.ReadTextFileRequest request) {
-		return agent.readTextFile(request);
+	public SessionClient client() {
+		return client;
 	}
 
 	@Override
-	public Mono<AcpSchema.WriteTextFileResponse> writeTextFile(AcpSchema.WriteTextFileRequest request) {
-		return agent.writeTextFile(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.RequestPermissionResponse> requestPermission(AcpSchema.RequestPermissionRequest request) {
-		return agent.requestPermission(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.CreateTerminalResponse> createTerminal(AcpSchema.CreateTerminalRequest request) {
-		return agent.createTerminal(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.TerminalOutputResponse> getTerminalOutput(AcpSchema.TerminalOutputRequest request) {
-		return agent.getTerminalOutput(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.ReleaseTerminalResponse> releaseTerminal(AcpSchema.ReleaseTerminalRequest request) {
-		return agent.releaseTerminal(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.WaitForTerminalExitResponse> waitForTerminalExit(
-			AcpSchema.WaitForTerminalExitRequest request) {
-		return agent.waitForTerminalExit(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.KillTerminalCommandResponse> killTerminal(AcpSchema.KillTerminalCommandRequest request) {
-		return agent.killTerminal(request);
-	}
-
-	@Override
-	public Mono<AcpSchema.CreateElicitationResponse> createElicitation(
-			AcpSchema.CreateElicitationRequest request) {
-		return agent.createElicitation(request);
-	}
-
-	@Override
-	public Mono<Void> completeElicitation(AcpSchema.CompleteElicitationNotification notification) {
-		return agent.completeElicitation(notification);
-	}
-
-	@Override
-	public NegotiatedCapabilities getClientCapabilities() {
+	public @Nullable NegotiatedCapabilities getClientCapabilities() {
 		return agent.getClientCapabilities();
+	}
+
+	// ========================================================================
+	// Cancellation
+	// ========================================================================
+
+	@Override
+	public boolean isCancelled() {
+		return cancellation.isCancelled();
+	}
+
+	@Override
+	public Mono<Void> whenCancelled() {
+		return cancellation.whenCancelled();
 	}
 
 	// ========================================================================
@@ -133,12 +133,12 @@ class DefaultPromptContext implements PromptContext {
 
 	@Override
 	public Mono<Void> sendMessage(String text) {
-		return sendUpdate(sessionId, new AgentMessageChunk("agent_message_chunk", new TextContent(text)));
+		return sendSessionUpdate(new AgentMessageChunk(new TextContent(text)));
 	}
 
 	@Override
 	public Mono<Void> sendThought(String text) {
-		return sendUpdate(sessionId, new AgentThoughtChunk("agent_thought_chunk", new TextContent(text)));
+		return sendSessionUpdate(new AgentThoughtChunk(new TextContent(text)));
 	}
 
 	@Override
@@ -147,29 +147,54 @@ class DefaultPromptContext implements PromptContext {
 	}
 
 	@Override
-	public Mono<String> readFile(String path, Integer startLine, Integer lineCount) {
-		return readTextFile(new ReadTextFileRequest(sessionId, path, startLine, lineCount))
+	public Mono<String> readFile(String path, @Nullable Integer startLine, @Nullable Integer lineCount) {
+		return client.readTextFile(new ReadTextFileRequest(sessionId, path, startLine, lineCount))
 				.map(AcpSchema.ReadTextFileResponse::content);
 	}
 
 	@Override
 	public Mono<Void> writeFile(String path, String content) {
-		return writeTextFile(new WriteTextFileRequest(sessionId, path, content)).then();
+		return client.writeTextFile(new WriteTextFileRequest(sessionId, path, content)).then();
 	}
 
 	@Override
 	public Mono<Boolean> askPermission(String action) {
-		ToolCallUpdate toolCall = new ToolCallUpdate(
-				UUID.randomUUID().toString(), action, ToolKind.EDIT, ToolCallStatus.PENDING,
-				null, null, null, null);
+		return askPermission(action, ToolKind.OTHER);
+	}
 
+	@Override
+	public Mono<Boolean> askPermission(String action, ToolKind kind) {
 		List<PermissionOption> options = List.of(
 				new PermissionOption("allow", "Allow", PermissionOptionKind.ALLOW_ONCE),
 				new PermissionOption("deny", "Deny", PermissionOptionKind.REJECT_ONCE));
 
-		return requestPermission(new RequestPermissionRequest(sessionId, toolCall, options))
+		return ask(action, kind, options)
 				.map(response -> response.outcome() instanceof PermissionSelected s
 						&& "allow".equals(s.optionId()));
+	}
+
+	/**
+	 * Asks the user about a tool call the client knows: announces it with a pending
+	 * {@code tool_call} update, sends the permission request naming it, then settles it with a
+	 * {@code tool_call_update}: completed once the user answered, failed if the request was
+	 * cancelled.
+	 */
+	private Mono<AcpSchema.RequestPermissionResponse> ask(String title, ToolKind kind, List<PermissionOption> options) {
+		return Mono.defer(() -> {
+			String toolCallId = UUID.randomUUID().toString();
+			ToolCall announce = new ToolCall("tool_call", toolCallId, title, null, kind, ToolCallStatus.PENDING, null, null,
+					null, null, null);
+			ToolCallUpdate toolCall = new ToolCallUpdate(toolCallId, title, kind, ToolCallStatus.PENDING);
+			return sendSessionUpdate(announce)
+				.then(client.requestPermission(new RequestPermissionRequest(sessionId, toolCall, options)))
+				.flatMap(response -> {
+					ToolCallStatus status = (response.outcome() instanceof PermissionSelected) ? ToolCallStatus.COMPLETED
+							: ToolCallStatus.FAILED;
+					return sendSessionUpdate(new ToolCallUpdateNotification("tool_call_update", toolCallId, null, null, null,
+							status, null, null, null, null, null))
+						.thenReturn(response);
+				});
+		});
 	}
 
 	@Override
@@ -184,17 +209,20 @@ class DefaultPromptContext implements PromptContext {
 					String.valueOf(i), options[i], PermissionOptionKind.ALLOW_ONCE));
 		}
 
-		ToolCallUpdate toolCall = new ToolCallUpdate(
-				UUID.randomUUID().toString(), question, ToolKind.OTHER,
-				ToolCallStatus.PENDING, null, null, null, null);
-
-		return requestPermission(new RequestPermissionRequest(sessionId, toolCall, permOptions))
-				.map(response -> {
+		return ask(question, ToolKind.OTHER, permOptions)
+				.flatMap(response -> {
 					if (response.outcome() instanceof PermissionSelected s) {
-						int idx = Integer.parseInt(s.optionId());
-						return options[idx];
+						for (int i = 0; i < options.length; i++) {
+							if (String.valueOf(i).equals(s.optionId())) {
+								return Mono.just(options[i]);
+							}
+						}
+						return Mono.error(AcpError.rejectedResponse(AcpSchema.METHOD_SESSION_REQUEST_PERMISSION,
+								"unoffered-option", "The client chose option '" + s.optionId()
+										+ "', which askChoice did not offer (0 to " + (options.length - 1) + ")",
+								Map.of("optionId", s.optionId())));
 					}
-					return null;
+					return Mono.empty();
 				});
 	}
 
@@ -205,29 +233,54 @@ class DefaultPromptContext implements PromptContext {
 
 	@Override
 	public Mono<CommandResult> execute(Command command) {
-		// Convert env map to list of EnvVariable
+		// Convert env map to list of EnvVariable; no variables leaves the wire field out
 		List<EnvVariable> envList = null;
-		if (command.env() != null) {
+		if (!command.env().isEmpty()) {
 			envList = command.env().entrySet().stream()
 					.map(e -> new EnvVariable(e.getKey(), e.getValue()))
 					.toList();
 		}
 
-		return createTerminal(new CreateTerminalRequest(
+		return client.createTerminal(new CreateTerminalRequest(
 				sessionId, command.executable(), command.args(),
 				command.cwd(), envList, command.outputByteLimit()))
 			.flatMap(createResp -> {
 				String terminalId = createResp.terminalId();
 				ReleaseTerminalRequest releaseReq = new ReleaseTerminalRequest(sessionId, terminalId);
+				// ACP: the agent MUST release every terminal it created (terminals.mdx), so the
+				// terminal is released exactly once whether the command ends, a step fails, or the
+				// caller cancels (the prompt was cancelled or timed out).
+				AtomicBoolean releaseSent = new AtomicBoolean();
+				Mono<Void> release = Mono.defer(() -> releaseSent.compareAndSet(false, true)
+						? client.releaseTerminal(releaseReq).then() : Mono.empty());
 
-				return waitForTerminalExit(new WaitForTerminalExitRequest(sessionId, terminalId))
-						.flatMap(exitResp -> getTerminalOutput(new TerminalOutputRequest(sessionId, terminalId))
-								.map(outputResp -> new CommandResult(outputResp.output(), exitResp.exitCode(), false)))
+				return client.waitForTerminalExit(new WaitForTerminalExitRequest(sessionId, terminalId))
+						.flatMap(exitResp -> client.getTerminalOutput(new TerminalOutputRequest(sessionId, terminalId))
+								.map(outputResp -> new CommandResult(outputResp.output(), exitResp.exitCode(),
+										exitResp.signal(), outputResp.truncated())))
 						// Release terminal after getting result, then return result
-						.flatMap(result -> releaseTerminal(releaseReq).thenReturn(result))
+						.flatMap(result -> release.thenReturn(result))
 						// On error, still release terminal before propagating error
-						.onErrorResume(error -> releaseTerminal(releaseReq).then(Mono.error(error)));
+						.onErrorResume(error -> release.then(Mono.error(error)))
+						// Cancelled: nobody waits for the release any more, so send it on its own
+						.doOnCancel(() -> release.subscribe(v -> {
+						}, error -> logReleaseFailure(terminalId, error)));
 			});
+	}
+
+	/**
+	 * A client's error answer is logged at WARN by its code and the SDK's description of it:
+	 * the client's message and data are its own text, logged at DEBUG only.
+	 */
+	private static void logReleaseFailure(String terminalId, Throwable error) {
+		if (error instanceof AcpError clientError) {
+			logger.warn("Could not release terminal {} of a cancelled command: the client answered {} {}", terminalId,
+					clientError.getCode(), AcpErrorCodes.getDescription(clientError.getCode()));
+			logger.debug("Could not release terminal {}: {}", terminalId, clientError.toString());
+		}
+		else {
+			logger.warn("Could not release terminal {} of a cancelled command: {}", terminalId, error.getMessage());
+		}
 	}
 
 }

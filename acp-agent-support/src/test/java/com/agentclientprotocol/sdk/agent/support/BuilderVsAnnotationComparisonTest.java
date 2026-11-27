@@ -20,19 +20,19 @@ import com.agentclientprotocol.sdk.client.AcpClient;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ClientCapabilities;
 import com.agentclientprotocol.sdk.spec.AcpSchema.CreateTerminalResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.FileSystemCapability;
-import com.agentclientprotocol.sdk.spec.AcpSchema.InitializeRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.InitializeResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.NewSessionRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.NewSessionResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.PromptRequest;
 import com.agentclientprotocol.sdk.spec.AcpSchema.PromptResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ReadTextFileResponse;
+import com.agentclientprotocol.sdk.spec.AcpSchema.KillTerminalCommandResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.ReleaseTerminalResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.TerminalOutputResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.TextContent;
 import com.agentclientprotocol.sdk.spec.AcpSchema.WaitForTerminalExitResponse;
 import com.agentclientprotocol.sdk.spec.AcpSchema.WriteTextFileResponse;
-import com.agentclientprotocol.sdk.test.InMemoryTransportPair;
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -107,7 +107,7 @@ class BuilderVsAnnotationComparisonTest {
 					.requestTimeout(TIMEOUT)
 					.build();
 
-			client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new PromptRequest("session-1", List.of(new TextContent("Hello")))).block(TIMEOUT);
 
@@ -164,7 +164,7 @@ class BuilderVsAnnotationComparisonTest {
 					.requestTimeout(TIMEOUT)
 					.build();
 
-			client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new PromptRequest("session-1", List.of(new TextContent("Hello")))).block(TIMEOUT);
 
@@ -209,7 +209,8 @@ class BuilderVsAnnotationComparisonTest {
 						ctx.writeFile("/test/output.txt", "processed: " + content);
 						writtenContent.set("processed: " + content);
 
-						return PromptResponse.text("Done");
+						ctx.sendMessage("Done");
+						return PromptResponse.endTurn();
 					})
 					.build();
 
@@ -219,13 +220,14 @@ class BuilderVsAnnotationComparisonTest {
 			ClientCapabilities fsCaps = new ClientCapabilities(
 					new FileSystemCapability(true, true), null);
 			AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+				.clientCapabilities(fsCaps)
 					.requestTimeout(TIMEOUT)
 					.clientCapabilities(fsCaps)
 					.readTextFileHandler(req -> Mono.just(new ReadTextFileResponse("file content")))
 					.writeTextFileHandler(req -> Mono.just(new WriteTextFileResponse()))
 					.build();
 
-			client.initialize(new InitializeRequest(1, fsCaps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new PromptRequest("file-session", List.of(new TextContent("process")))).block(TIMEOUT);
 
@@ -269,7 +271,8 @@ class BuilderVsAnnotationComparisonTest {
 					ctx.writeFile("/test/output.txt", "processed: " + content);
 					writtenContent.set("processed: " + content);
 
-					return PromptResponse.text("Done");
+					ctx.sendMessage("Done");
+					return PromptResponse.endTurn();
 				}
 			}
 
@@ -284,13 +287,14 @@ class BuilderVsAnnotationComparisonTest {
 			ClientCapabilities fsCaps = new ClientCapabilities(
 					new FileSystemCapability(true, true), null);
 			AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+				.clientCapabilities(fsCaps)
 					.requestTimeout(TIMEOUT)
 					.clientCapabilities(fsCaps)
 					.readTextFileHandler(req -> Mono.just(new ReadTextFileResponse("file content")))
 					.writeTextFileHandler(req -> Mono.just(new WriteTextFileResponse()))
 					.build();
 
-			client.initialize(new InitializeRequest(1, fsCaps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new PromptRequest("file-session", List.of(new TextContent("process")))).block(TIMEOUT);
 
@@ -332,7 +336,8 @@ class BuilderVsAnnotationComparisonTest {
 						var result = ctx.execute("echo", "hello");
 						executedCommand.set("echo hello");
 						exitCode.set(result.exitCode());
-						return PromptResponse.text("Exit code: " + result.exitCode());
+						ctx.sendMessage("Exit code: " + result.exitCode());
+						return PromptResponse.endTurn();
 					})
 					.build();
 
@@ -341,6 +346,7 @@ class BuilderVsAnnotationComparisonTest {
 
 			ClientCapabilities termCaps = new ClientCapabilities(null, true);
 			AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+				.clientCapabilities(termCaps)
 					.requestTimeout(TIMEOUT)
 					.clientCapabilities(termCaps)
 					.createTerminalHandler(req -> {
@@ -351,9 +357,10 @@ class BuilderVsAnnotationComparisonTest {
 					.waitForTerminalExitHandler(req -> Mono.just(new WaitForTerminalExitResponse(0, null)))
 					.terminalOutputHandler(req -> Mono.just(new TerminalOutputResponse("hello\n", false, null)))
 					.releaseTerminalHandler(req -> Mono.just(new ReleaseTerminalResponse()))
+					.killTerminalHandler(req -> Mono.just(new KillTerminalCommandResponse()))
 					.build();
 
-			client.initialize(new InitializeRequest(1, termCaps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new PromptRequest("term-session", List.of(new TextContent("run")))).block(TIMEOUT);
 
@@ -393,7 +400,8 @@ class BuilderVsAnnotationComparisonTest {
 					var result = ctx.execute("echo", "hello");
 					executedCommand.set("echo hello");
 					exitCode.set(result.exitCode());
-					return PromptResponse.text("Exit code: " + result.exitCode());
+					ctx.sendMessage("Exit code: " + result.exitCode());
+					return PromptResponse.endTurn();
 				}
 			}
 
@@ -407,6 +415,7 @@ class BuilderVsAnnotationComparisonTest {
 
 			ClientCapabilities termCaps = new ClientCapabilities(null, true);
 			AcpAsyncClient client = AcpClient.async(transportPair.clientTransport())
+				.clientCapabilities(termCaps)
 					.requestTimeout(TIMEOUT)
 					.clientCapabilities(termCaps)
 					.createTerminalHandler(req -> {
@@ -417,9 +426,10 @@ class BuilderVsAnnotationComparisonTest {
 					.waitForTerminalExitHandler(req -> Mono.just(new WaitForTerminalExitResponse(0, null)))
 					.terminalOutputHandler(req -> Mono.just(new TerminalOutputResponse("hello\n", false, null)))
 					.releaseTerminalHandler(req -> Mono.just(new ReleaseTerminalResponse()))
+					.killTerminalHandler(req -> Mono.just(new KillTerminalCommandResponse()))
 					.build();
 
-			client.initialize(new InitializeRequest(1, termCaps)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			client.prompt(new PromptRequest("term-session", List.of(new TextContent("run")))).block(TIMEOUT);
 
@@ -477,7 +487,7 @@ class BuilderVsAnnotationComparisonTest {
 					.requestTimeout(TIMEOUT)
 					.build();
 
-			client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			PromptResponse resp = client.prompt(new PromptRequest("s1", List.of(new TextContent("World"))))
 					.block(TIMEOUT);
@@ -528,7 +538,7 @@ class BuilderVsAnnotationComparisonTest {
 					.requestTimeout(TIMEOUT)
 					.build();
 
-			client.initialize(new InitializeRequest(1, null)).block(TIMEOUT);
+			client.initialize().block(TIMEOUT);
 			client.newSession(new NewSessionRequest("/workspace", List.of())).block(TIMEOUT);
 			PromptResponse resp = client.prompt(new PromptRequest("v1", List.of(new TextContent("test"))))
 					.block(TIMEOUT);

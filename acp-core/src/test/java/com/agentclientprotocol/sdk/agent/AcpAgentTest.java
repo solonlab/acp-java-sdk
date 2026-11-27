@@ -11,11 +11,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.agentclientprotocol.sdk.spec.AcpSchema;
-import com.agentclientprotocol.sdk.test.InMemoryTransportPair;
+import com.agentclientprotocol.sdk.agent.transport.InMemoryTransportPair;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for {@link AcpAgent} factory and the high-level agent API.
@@ -41,6 +42,33 @@ class AcpAgentTest {
 			assertThat(agent).isNotNull();
 			assertThat(agent).isInstanceOf(DefaultAcpAsyncAgent.class);
 
+			agent.close();
+		}
+		finally {
+			transportPair.closeGracefully().block(TIMEOUT);
+		}
+	}
+
+	@Test
+	void callsToTheClientBeforeStartFailWithIllegalState() {
+		var transportPair = InMemoryTransportPair.create();
+		try {
+			AcpAsyncAgent agent = AcpAgent.async(transportPair.agentTransport()).promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
+			List<Mono<?>> calls = List.of(
+					agent.sendSessionUpdate("s", new AcpSchema.AgentMessageChunk(new AcpSchema.TextContent("hi"))),
+					agent.readTextFile(new AcpSchema.ReadTextFileRequest("s", "/f", null, null)),
+					agent.writeTextFile(new AcpSchema.WriteTextFileRequest("s", "/f", "x")),
+					agent.createTerminal(new AcpSchema.CreateTerminalRequest("s", "ls", null, null, null, null)),
+					agent.getTerminalOutput(new AcpSchema.TerminalOutputRequest("s", "t")),
+					agent.releaseTerminal(new AcpSchema.ReleaseTerminalRequest("s", "t")),
+					agent.waitForTerminalExit(new AcpSchema.WaitForTerminalExitRequest("s", "t")),
+					agent.killTerminal(new AcpSchema.KillTerminalCommandRequest("s", "t")),
+					agent.completeElicitation(new AcpSchema.CompleteElicitationNotification("e")));
+			for (Mono<?> call : calls) {
+				assertThatThrownBy(() -> call.block(TIMEOUT)).isInstanceOf(IllegalStateException.class)
+					.hasMessage("Agent not started");
+			}
+			agent.closeGracefully().block(TIMEOUT);
 			agent.close();
 		}
 		finally {
@@ -83,7 +111,7 @@ class AcpAgentTest {
 					return Mono.just(new AcpSchema.InitializeResponse(1,
 							new AcpSchema.AgentCapabilities(true, null, null), List.of()));
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			agent.start().block(TIMEOUT);
 			Thread.sleep(100);
@@ -130,7 +158,7 @@ class AcpAgentTest {
 					receivedRequest.set(request);
 					return Mono.just(new AcpSchema.NewSessionResponse("session-123", null, null));
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			agent.start().block(TIMEOUT);
 			Thread.sleep(100);
@@ -227,7 +255,7 @@ class AcpAgentTest {
 					notificationLatch.countDown();
 					return Mono.empty();
 				})
-				.build();
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 			agent.start().block(TIMEOUT);
 			Thread.sleep(100);
@@ -266,7 +294,7 @@ class AcpAgentTest {
 					receivedRequest.set(request);
 					return new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of());
 				})
-				.build();
+				.promptHandler((request, context) -> AcpSchema.PromptResponse.endTurn()).build();
 
 			// Verify async() returns the underlying agent
 			assertThat(agent.async()).isNotNull();
@@ -282,7 +310,7 @@ class AcpAgentTest {
 	void agentCloseGracefullyCompletesWithoutError() throws Exception {
 		var transportPair = InMemoryTransportPair.create();
 
-		AcpAsyncAgent agent = AcpAgent.async(transportPair.agentTransport()).build();
+		AcpAsyncAgent agent = AcpAgent.async(transportPair.agentTransport()).promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn())).build();
 
 		agent.start().block(TIMEOUT);
 		Thread.sleep(100);
@@ -299,6 +327,7 @@ class AcpAgentTest {
 			AcpSyncAgent agent = AcpAgent.sync(transportPair.agentTransport())
 				.initializeHandler(
 						request -> new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of()))
+				.promptHandler((request, context) -> AcpSchema.PromptResponse.endTurn())
 				.build();
 
 			// Before initialization, capabilities should be null
@@ -318,6 +347,7 @@ class AcpAgentTest {
 			AcpAsyncAgent agent = AcpAgent.async(transportPair.agentTransport())
 				.initializeHandler(request -> Mono
 					.just(new AcpSchema.InitializeResponse(1, new AcpSchema.AgentCapabilities(), List.of())))
+				.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn()))
 				.build();
 
 			// Before initialization, capabilities should be null

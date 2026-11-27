@@ -180,7 +180,7 @@ class NegotiatedCapabilitiesTest {
 	@Test
 	void fromAgentExtractsProvidersCapability() {
 		AcpSchema.AgentCapabilities agentCaps = new AcpSchema.AgentCapabilities(true, null,
-				new AcpSchema.McpCapabilities(), new AcpSchema.PromptCapabilities(),
+				new AcpSchema.McpCapabilities(), new AcpSchema.PromptCapabilities(), null,
 				new AcpSchema.ProvidersCapabilities(), null);
 
 		NegotiatedCapabilities caps = NegotiatedCapabilities.fromAgent(agentCaps);
@@ -289,13 +289,12 @@ class NegotiatedCapabilitiesTest {
 	}
 
 	@Test
-	void capabilityExceptionConvertsToProtocolException() {
-		AcpCapabilityException exception = new AcpCapabilityException("terminal");
-
-		var protocolException = exception.toProtocolException();
-
-		assertThat(protocolException.getCode()).isEqualTo(-32001);
-		assertThat(protocolException.getData()).isEqualTo("terminal");
+	void aMissingCapabilityHasOneProtocolAnswer() {
+		// ACP's elicitation RFD names -32602 (Invalid params) for an elicitation mode the client
+		// did not declare, which is the one answer the SDK gives; there is no second converter
+		// that answers -32600.
+		assertThat(java.util.Arrays.stream(AcpCapabilityException.class.getMethods())
+			.map(java.lang.reflect.Method::getName)).doesNotContain("toProtocolException");
 	}
 
 }

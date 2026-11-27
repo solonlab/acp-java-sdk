@@ -61,10 +61,10 @@ class GeminiCliIT {
 		// Create transport
 		StdioAcpClientTransport transport = new StdioAcpClientTransport(params, jsonMapper);
 
-		// Build client with session update consumer
+		// Build client with session update handler
 		AcpAsyncClient client = AcpClient.async(transport)
 			.requestTimeout(Duration.ofSeconds(30))
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				logger.info("Received session update: sessionId={}, updateType={}", notification.sessionId(),
 						notification.update().getClass().getSimpleName());
 				return Mono.empty();
@@ -76,7 +76,7 @@ class GeminiCliIT {
 
 			// Initialize
 			AcpSchema.InitializeResponse initResponse = client
-				.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities()))
+				.initialize()
 				.block();
 
 			assertThat(initResponse).isNotNull();
@@ -135,8 +135,12 @@ class GeminiCliIT {
 
 		// Build client with handlers for session updates and permissions
 		AcpAsyncClient client = AcpClient.async(transport)
+			.clientCapabilities(new AcpSchema.ClientCapabilities(
+					new AcpSchema.FileSystemCapability(true, false), // read only
+					true // permissions
+			))
 			.requestTimeout(Duration.ofSeconds(60))
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				AcpSchema.SessionUpdate update = notification.update();
 				String updateType = update.getClass().getSimpleName();
 				updateTypeCounts.computeIfAbsent(updateType, k -> new AtomicInteger(0)).incrementAndGet();
@@ -167,7 +171,7 @@ class GeminiCliIT {
 
 				// Find the allow_once option or use first option
 				String optionId = request.options().stream()
-					.filter(opt -> opt.kind() == AcpSchema.PermissionOptionKind.ALLOW_ONCE)
+					.filter(opt -> AcpSchema.PermissionOptionKind.ALLOW_ONCE.equals(opt.kind()))
 					.findFirst()
 					.map(AcpSchema.PermissionOption::optionId)
 					.orElse(request.options().get(0).optionId());
@@ -192,10 +196,7 @@ class GeminiCliIT {
 		try {
 			// Initialize
 			AcpSchema.InitializeResponse initResponse = client
-				.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities(
-						new AcpSchema.FileSystemCapability(true, false), // read only
-						true // permissions
-				)))
+				.initialize()
 				.block();
 
 			assertThat(initResponse).isNotNull();
@@ -260,7 +261,7 @@ class GeminiCliIT {
 
 		AcpAsyncClient client = AcpClient.async(transport)
 			.requestTimeout(Duration.ofSeconds(30))
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				allUpdates.add(notification.update());
 				return Mono.empty();
 			})
@@ -269,7 +270,7 @@ class GeminiCliIT {
 		try {
 			// Initialize
 			AcpSchema.InitializeResponse initResponse = client
-				.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities()))
+				.initialize()
 				.block();
 			assertThat(initResponse).isNotNull();
 
@@ -339,7 +340,7 @@ class GeminiCliIT {
 
 		AcpAsyncClient client = AcpClient.async(transport)
 			.requestTimeout(Duration.ofSeconds(60))
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				updateCount.incrementAndGet();
 				logger.info("Update received: {}", notification.update().getClass().getSimpleName());
 				return Mono.empty();
@@ -348,7 +349,7 @@ class GeminiCliIT {
 
 		try {
 			// Initialize
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities())).block();
+			client.initialize().block();
 
 			// Create session
 			AcpSchema.NewSessionResponse sessionResponse = client
@@ -419,8 +420,12 @@ class GeminiCliIT {
 		logger.info("Using temp directory: {}", tempDir);
 
 		AcpAsyncClient client = AcpClient.async(transport)
+			.clientCapabilities(new AcpSchema.ClientCapabilities(
+					new AcpSchema.FileSystemCapability(true, true), // read and write
+					true // permissions
+			))
 			.requestTimeout(Duration.ofSeconds(60))
-			.sessionUpdateConsumer(notification -> {
+			.sessionUpdateHandler(notification -> {
 				logger.info("Update: {}", notification.update().getClass().getSimpleName());
 				return Mono.empty();
 			})
@@ -428,7 +433,7 @@ class GeminiCliIT {
 			.requestPermissionHandler((AcpSchema.RequestPermissionRequest request) -> {
 				logger.info("Permission request: {}", request.toolCall().title());
 				String optionId = request.options().stream()
-					.filter(opt -> opt.kind() == AcpSchema.PermissionOptionKind.ALLOW_ONCE)
+					.filter(opt -> AcpSchema.PermissionOptionKind.ALLOW_ONCE.equals(opt.kind()))
 					.findFirst()
 					.map(AcpSchema.PermissionOption::optionId)
 					.orElse(request.options().get(0).optionId());
@@ -472,10 +477,7 @@ class GeminiCliIT {
 
 		try {
 			// Initialize with write capability
-			client.initialize(new AcpSchema.InitializeRequest(1, new AcpSchema.ClientCapabilities(
-					new AcpSchema.FileSystemCapability(true, true), // read and write
-					true // permissions
-			))).block();
+			client.initialize().block();
 
 			// Create session in temp directory
 			AcpSchema.NewSessionResponse sessionResponse = client
