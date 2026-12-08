@@ -6,7 +6,6 @@ package com.agentclientprotocol.sdk.micronaut.agent;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
@@ -17,6 +16,10 @@ import com.agentclientprotocol.sdk.agent.support.interceptor.AcpInterceptor;
 import com.agentclientprotocol.sdk.agent.support.resolver.ArgumentResolver;
 import com.agentclientprotocol.sdk.annotation.AcpAgent;
 import com.agentclientprotocol.sdk.client.AcpSyncClient;
+import com.agentclientprotocol.sdk.http.server.AcpHttpEndpoint;
+import com.agentclientprotocol.sdk.identity.AcpIdentityScope;
+import com.agentclientprotocol.sdk.identity.AcpSessionAccess;
+import com.agentclientprotocol.sdk.identity.AcpSessionOwners;
 import com.agentclientprotocol.sdk.integration.AcpAgentDiscovery;
 import com.agentclientprotocol.sdk.integration.AcpAgentDiscovery.AgentCandidate;
 import com.agentclientprotocol.sdk.integration.AcpAgentHost;
@@ -24,21 +27,21 @@ import com.agentclientprotocol.sdk.integration.AcpAgentSettings;
 import com.agentclientprotocol.sdk.integration.AcpAgentTransports;
 import com.agentclientprotocol.sdk.integration.AcpAgents;
 import com.agentclientprotocol.sdk.integration.AcpHost;
+import com.agentclientprotocol.sdk.integration.AcpIdentityMapper;
 import com.agentclientprotocol.sdk.integration.AcpInProcess;
-import com.agentclientprotocol.sdk.integration.AcpListenerHost;
-import com.agentclientprotocol.sdk.integration.AcpListeners;
-import com.agentclientprotocol.sdk.integration.AcpTransportThreads;
+import com.agentclientprotocol.sdk.json.AcpJsonMapper;
 import com.agentclientprotocol.sdk.spec.AcpAgentTransport;
 import io.micronaut.context.ApplicationContext;
 import io.micronaut.context.BeanProvider;
 import io.micronaut.context.annotation.Requires;
 import io.micronaut.context.event.ApplicationEventListener;
 import io.micronaut.context.event.StartupEvent;
+import io.micronaut.core.reflect.ClassUtils;
 import io.micronaut.core.util.StringUtils;
 import io.micronaut.inject.BeanDefinition;
 import io.micronaut.inject.qualifiers.Qualifiers;
-import io.micronaut.runtime.EmbeddedApplication;
 import io.micronaut.runtime.graceful.GracefulShutdownCapable;
+import io.micronaut.runtime.server.EmbeddedServer;
 import io.micronaut.scheduling.TaskExecutors;
 import jakarta.annotation.PreDestroy;
 import jakarta.inject.Singleton;
@@ -52,8 +55,7 @@ import org.slf4j.LoggerFactory;
  * bean-defining annotation) as well as {@code @AcpAgent}: it is a bean like any other, found from
  * its compile-time bean definition with no classpath scan. Exactly one such bean is allowed; with
  * none, as in a client-only application, nothing is started. The application rarely calls this
- * class itself; inject it for {@link #port()} in a test. The module's README walks through an
- * agent.
+ * class itself. The module's README walks through an agent.
  *
  * <p>The transport comes from {@link AcpAgentConfiguration}:
  * <ul>
@@ -64,27 +66,41 @@ import org.slf4j.LoggerFactory;
  * answer is written, the runtime closes the application context
  * ({@code acp.agent.shutdown-on-transport-end}), and the process exits. An application bean of type
  * {@code AcpAgentTransport} replaces stdio, for tests among others.</li>
- * <li>{@code http} or {@code websocket}: the SDK's Streamable HTTP listener from
- * {@code acp-streamable-http-jetty}, on its own port, serving Streamable HTTP and WebSocket on one
- * path, with one agent per connection invoking the same bean, whose handlers must therefore be
- * thread-safe.</li>
+ * <li>{@code http} or {@code websocket}: Micronaut's own HTTP server, which the application adds
+ * ({@code micronaut-http-server-netty} and {@code micronaut-websocket}), serves Streamable HTTP and WebSocket on one path
+ * ({@code acp.agent.transport.http.path}), on the server's port and behind its filters, so
+ * {@code micronaut-security} protects it like any other route. The runtime creates the SDK's
+ * framework-neutral endpoint ({@code AcpHttpEndpoint}); the module's own controller and WebSocket
+ * hand it their requests. There is one agent per connection invoking the same bean, whose
+ * handlers must therefore be thread-safe.</li>
  * </ul>
  *
  * <p>The agent's timeouts come from {@link AcpAgentConfiguration}. {@code AcpInterceptor},
  * {@code ArgumentResolver} and {@code ReturnValueHandler} beans are added to the agent, in their
- * bean order. Handler methods run on Micronaut's virtual-thread executor
- * ({@code TaskExecutors.VIRTUAL}) on JDK 21 and later, and so does the HTTP listener, which then
- * creates no pool of its own; before, they run on the SDK's own pool and Jetty's. Handler methods
+ * bean order. The signed-in user of each message reaches the handlers through three optional beans,
+ * which the module's security package declares when {@code micronaut-security} is present: an
+ * {@code AcpIdentityScope} puts the user into the security context while a handler runs, an
+ * {@code AcpIdentityMapper} turns each HTTP request's principal into the message's identity, and
+ * an {@code AcpSessionAccess} bean, the application's, replaces the default check of who may act
+ * on a session (its creator). Handler methods run on Micronaut's virtual-thread executor
+ * ({@code TaskExecutors.VIRTUAL}) on JDK 21 and later; before, they run on the SDK's own pool.
+ * Handler methods
  * may also return a {@code Mono}, a {@code CompletionStage} or a single-value Reactive Streams
  * {@code Publisher}, which {@code AcpAgentSupport} waits for.
  *
  * <p>Stopping: closing the context closes the agent gracefully, then at once: over stdio after at
  * most {@code acp.agent.shutdown-timeout} (10 seconds by default), over HTTP after at most
- * {@code acp.agent.transport.http.shutdown-timeout} (5 seconds by default) plus 5 seconds. With
- * {@code micronaut.lifecycle.graceful-shutdown.enabled} the listener drains through Micronaut's
- * graceful shutdown first. An application without an embedded server has no shutdown
- * hook of Micronaut's, so the runtime registers one that closes the agent and the context on
- * SIGTERM. With {@code acp.agent.enabled=false} this bean does not exist.
+ * {@code acp.agent.transport.http.shutdown-timeout} (5 seconds by default) plus 5 seconds: open
+ * SSE streams end with a closing comment. The agent closes as the context's stop begins
+ * ({@code ShutdownEvent}), before any bean is destroyed, Netty's event loops included, and over
+ * HTTP the close waits until Micronaut has written each stream's end. With
+ * {@code micronaut.lifecycle.graceful-shutdown.enabled} the endpoint drains through Micronaut's
+ * graceful shutdown, beside the server's own, which would otherwise wait for streams that never
+ * end. On SIGTERM a JVM shutdown hook of the runtime's closes the agent, then the context. It is
+ * registered whatever else runs: an application started without {@code Micronaut.run}, or
+ * without an embedded server, has no hook of Micronaut's. Where Micronaut's hook runs too, both
+ * close the context as Micronaut's does, a started server first, so they cannot deadlock and the
+ * context closes once. With {@code acp.agent.enabled=false} this bean does not exist.
  */
 @Singleton
 @Requires(property = AcpAgentConfiguration.PREFIX + ".enabled", notEquals = StringUtils.FALSE)
@@ -92,7 +108,14 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 
 	private static final Logger logger = LoggerFactory.getLogger(AcpAgentRuntime.class);
 
-	/** Margin over the listener's own shutdown bound when closing waits for it. */
+	/**
+	 * What serving over HTTP needs besides this module, whose own Micronaut HTTP dependencies are
+	 * optional so that a stdio agent starts no server: Micronaut's server, and its WebSocket API.
+	 */
+	static final List<String> HTTP_MODULES = List.of("io.micronaut:micronaut-http-server-netty",
+			"io.micronaut:micronaut-websocket");
+
+	/** Margin over the endpoint's own shutdown bound when closing waits for it. */
 	private static final Duration CLOSE_MARGIN = Duration.ofSeconds(5);
 
 	private final ApplicationContext context;
@@ -114,6 +137,9 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 	private @Nullable AgentCandidate<?> agentBean;
 
 	private @Nullable Thread shutdownHook;
+
+	/** Micronaut's HTTP server, once it has started; the context's close stops it first. */
+	private volatile @Nullable EmbeddedServer server;
 
 	private boolean started;
 
@@ -143,11 +169,11 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 	/**
 	 * Starts serving the {@code @AcpAgent} bean, once; the application context's start does this.
 	 * Does nothing when the application has no such bean, when it has started already, or once
-	 * closing has begun. Returns once the transport or the listener has started. Over a single
+	 * closing has begun. Returns once the transport or the endpoint has started. Over a single
 	 * transport (stdio) it also starts a non-daemon thread that keeps the JVM up until the
 	 * transport ends, since the SDK's own threads are daemons.
 	 * @throws IllegalStateException if the application has more than one {@code @AcpAgent} bean, or
-	 * asks for HTTP without {@code acp-streamable-http-jetty}
+	 * asks for HTTP without Micronaut's HTTP server
 	 */
 	public void start() {
 		synchronized (lock) {
@@ -163,9 +189,14 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 			AcpAgentSettings settings = config.toSettings();
 			logger.info("Serving @AcpAgent bean {} over {}", agent.userClass().getName(), settings.transport());
 			// Handlers block: they run on Micronaut's virtual-thread executor where the JVM has
-			// one, else on the SDK's own pool. The listener serves on the same executor.
-			AcpHost newHost = createHost(AcpAgents.builder(agent, settings, interceptors, argumentResolvers,
-					returnValueHandlers, virtualExecutor()), settings);
+			// one, else on the SDK's own pool.
+			AcpAgentSupport.Builder builder = AcpAgents.builder(agent, settings, interceptors, argumentResolvers,
+					returnValueHandlers, virtualExecutor());
+			// The security adapter, and the application's session membership check, when present.
+			context.findBean(AcpIdentityScope.class).ifPresent(builder::identityScope);
+			context.findBean(AcpSessionAccess.class)
+				.ifPresent(access -> builder.sessionOwners(new AcpSessionOwners(access)));
+			AcpHost newHost = createHost(builder, settings);
 			// Before the host serves anything, so a SIGTERM after the first answer is handled.
 			registerShutdownHook();
 			try {
@@ -175,8 +206,9 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 				removeShutdownHook();
 				throw ex;
 			}
-			newHost.port()
-				.ifPresent(port -> logger.info("ACP agent listening on port {}, path {}", port, settings.http().path()));
+			if (settings.servesHttp()) {
+				logger.info("ACP agent served on Micronaut's HTTP server at {}", AcpEndpointHost.path(settings.http().path()));
+			}
 			this.host = newHost;
 			this.agentBean = agent;
 			if (settings.inProcess()) {
@@ -191,13 +223,20 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 	}
 
 	/**
-	 * Returns the port the HTTP listener is bound to, useful with
-	 * {@code acp.agent.transport.http.listener.port=0}.
-	 * @return the port, or empty over stdio, before the start and after the close
+	 * The endpoint the HTTP routes hand their requests to, while an agent is served over HTTP.
+	 * @return the endpoint, or null over another transport, before the start and after the close
 	 */
-	public OptionalInt port() {
-		AcpHost current = currentHost();
-		return (current != null) ? current.port() : OptionalInt.empty();
+	@Nullable AcpHttpEndpoint endpoint() {
+		AcpEndpointHost http = endpointHost();
+		return (http != null) ? http.endpoint() : null;
+	}
+
+	/**
+	 * The host of the endpoint, while an agent is served over HTTP.
+	 * @return the host, or null over another transport, before the start and after the close
+	 */
+	@Nullable AcpEndpointHost endpointHost() {
+		return (currentHost() instanceof AcpEndpointHost http) ? http : null;
 	}
 
 	/**
@@ -210,8 +249,8 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 
 	/**
 	 * Stops the agent gracefully when Micronaut's graceful shutdown asks: in-flight requests are
-	 * answered or cancelled and the transport or listener closes. Completes at once when no agent
-	 * is served.
+	 * answered or cancelled, and the transport closes, or over HTTP every connection: SSE streams
+	 * end and WebSockets close with 1001. Completes at once when no agent is served.
 	 * @return completes when the agent has stopped
 	 */
 	@Override
@@ -274,8 +313,8 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 		if (!config.toSettings().servesHttp()) {
 			return config.getShutdownTimeout();
 		}
-		Duration listenerTimeout = config.getTransport().getHttp().getShutdownTimeout();
-		Duration bound = (listenerTimeout != null) ? listenerTimeout : Duration.ofSeconds(5);
+		Duration endpointTimeout = config.getTransport().getHttp().getShutdownTimeout();
+		Duration bound = (endpointTimeout != null) ? endpointTimeout : Duration.ofSeconds(5);
 		return bound.plus(CLOSE_MARGIN);
 	}
 
@@ -313,22 +352,40 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 			};
 			return new AcpAgentHost(builder.transport(transport).build(), onTransportEnd);
 		}
-		if (!AcpListeners.isListenerAvailable()) {
+		if (!servesOnMicronautsServer()) {
 			throw new IllegalStateException(AcpAgentConfiguration.PREFIX + ".transport.type="
-					+ settings.transport().value() + " needs com.agentclientprotocol:acp-streamable-http-jetty on the classpath");
+					+ settings.transport().value() + " serves the agent on Micronaut's HTTP server: add "
+					+ String.join(" and ", HTTP_MODULES) + " to the application");
 		}
-		ExecutorService virtual = virtualExecutor();
-		return new AcpListenerHost(AcpListeners.listener(settings, builder.buildFactory(),
-				(virtual != null) ? AcpTransportThreads.executor(virtual) : AcpTransportThreads.sdkDefault()));
+		AcpIdentityMapper mapper = context.findBean(AcpIdentityMapper.class).orElse(null);
+		return new AcpEndpointHost((mapper != null)
+				? AcpHttpEndpoint.create(AcpJsonMapper.createDefault(), builder.buildFactory(), settings.toOptions(false),
+						mapper::identityOf)
+				: AcpHttpEndpoint.create(AcpJsonMapper.createDefault(), builder.buildFactory(), settings.toOptions(false)));
 	}
 
-	/** Closes the context on SIGTERM when no embedded server's hook of Micronaut's does. */
+	/**
+	 * Whether the application can serve the endpoint on Micronaut's server: it has an embedded
+	 * server, and the WebSocket API the module's routes are built on (without it Micronaut leaves
+	 * those routes out, and the path would answer 404).
+	 */
+	private boolean servesOnMicronautsServer() {
+		ClassLoader loader = AcpAgentRuntime.class.getClassLoader();
+		return context.containsBean(EmbeddedServer.class)
+				&& ClassUtils.isPresent("io.micronaut.websocket.annotation.ServerWebSocket", loader)
+				&& ClassUtils.isPresent("io.micronaut.http.annotation.Controller", loader);
+	}
+
+	/**
+	 * Closes the agent, then the context, on SIGTERM. Registered whether or not Micronaut has a hook
+	 * of its own: Micronaut registers one only for an embedded application that
+	 * {@code Micronaut.run} started. Where both run, they run at once, and each closes the context
+	 * the same way ({@link #closeContext()}), so the context closes once.
+	 */
 	private void registerShutdownHook() {
-		if (context.findBean(EmbeddedApplication.class).isEmpty()) {
-			Thread hook = new Thread(this::onSignal, "acp-agent-shutdown-hook");
-			Runtime.getRuntime().addShutdownHook(hook);
-			this.shutdownHook = hook;
-		}
+		Thread hook = new Thread(this::onSignal, "acp-agent-shutdown-hook");
+		Runtime.getRuntime().addShutdownHook(hook);
+		this.shutdownHook = hook;
 	}
 
 	private void onTransportEnd() {
@@ -344,12 +401,34 @@ public final class AcpAgentRuntime implements ApplicationEventListener<StartupEv
 	 * SIGTERM: closes the agent itself first, since the context may still be starting (it
 	 * counts as running only once every startup listener has returned), then the context.
 	 */
-	private void onSignal() {
+	void onSignal() {
 		close();
 		closeContext();
 	}
 
+	/**
+	 * Records Micronaut's HTTP server once it has started, so that {@link #closeContext()} stops it
+	 * before the context.
+	 * @param started the server that published its {@code ServerStartupEvent}
+	 */
+	void serverStarted(EmbeddedServer started) {
+		this.server = started;
+	}
+
+	/**
+	 * Closes the context as Micronaut's own SIGTERM hook does: a started server first, then the
+	 * context. A server's stop holds the server's monitor while it stops the context, and the
+	 * context's stop holds the context's monitor while it stops the server bean; were this hook to
+	 * close the context first while Micronaut's hook stops the server, each would hold the monitor
+	 * the other waits for. In the one order, whichever comes second waits, then finds both stopped.
+	 * The server is stopped even when it no longer counts as running: it stops counting as running
+	 * as its stop begins, and stopping it again waits for that stop to end.
+	 */
 	private void closeContext() {
+		EmbeddedServer started = this.server;
+		if (started != null) {
+			started.stop();
+		}
 		if (context.isRunning()) {
 			context.close();
 		}

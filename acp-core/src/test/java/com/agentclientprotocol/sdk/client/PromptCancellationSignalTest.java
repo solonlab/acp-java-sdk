@@ -79,7 +79,7 @@ class PromptCancellationSignalTest {
 
 			assertThat(answer.get(5, TimeUnit.SECONDS).stopReason()).isEqualTo(AcpSchema.StopReason.CANCELLED);
 			assertThat(stop.isCancelled()).isTrue();
-			assertThat(cancels.get()).isEqualTo(1);
+			awaitCancels(1);
 		}
 		finally {
 			client.close();
@@ -141,6 +141,54 @@ class PromptCancellationSignalTest {
 			endTurn.close();
 			other.closeGracefully().block(TIMEOUT);
 		}
+	}
+
+	// CancellationSignal: cancelling it after the answer has arrived sends nothing, also when the
+	// caller cancels it the moment it receives the answer
+	@Test
+	void aSignalCancelledOnTheAnswerSendsNoCancel() {
+		InMemoryTransportPair other = InMemoryTransportPair.create();
+		AtomicInteger otherCancels = new AtomicInteger();
+		AcpAsyncAgent endTurn = AcpAgent.async(other.agentTransport())
+			.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn()))
+			.cancelHandler(notification -> Mono.fromRunnable(otherCancels::incrementAndGet))
+			.build();
+		endTurn.start().block(TIMEOUT);
+		AcpAsyncClient client = AcpClient.async(other.clientTransport()).requestTimeout(TIMEOUT).build();
+		try {
+			client.initialize().block(TIMEOUT);
+			String sessionId = client.newSession(new AcpSchema.NewSessionRequest("/w", List.of()))
+				.block(TIMEOUT)
+				.sessionId();
+			CancellationSignal stop = new CancellationSignal();
+
+			AcpSchema.PromptResponse response = client.prompt(request(sessionId), stop)
+				.doOnNext(answer -> stop.cancel())
+				.block(TIMEOUT);
+			// a round trip after anything the cancel could have sent
+			client.newSession(new AcpSchema.NewSessionRequest("/w", List.of())).block(TIMEOUT);
+
+			assertThat(response.stopReason()).isEqualTo(AcpSchema.StopReason.END_TURN);
+			assertThat(otherCancels.get()).isZero();
+		}
+		finally {
+			client.close();
+			endTurn.close();
+			other.closeGracefully().block(TIMEOUT);
+		}
+	}
+
+	/**
+	 * Waits until the agent's cancel handler has counted {@code count} cancels, then checks it. The
+	 * SDK answers the cancelled prompt and runs the agent's {@code session/cancel} handler
+	 * independently, so the answer can reach the client first.
+	 */
+	private void awaitCancels(int count) throws InterruptedException {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (cancels.get() < count && System.nanoTime() < deadline) {
+			Thread.sleep(5);
+		}
+		assertThat(cancels.get()).isEqualTo(count);
 	}
 
 }

@@ -12,6 +12,8 @@ import java.util.function.Function;
 import com.agentclientprotocol.sdk.agent.AcpAgentFactory;
 import com.agentclientprotocol.sdk.agent.AcpAsyncAgent;
 import com.agentclientprotocol.sdk.error.AcpConnectionException;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
+import com.agentclientprotocol.sdk.identity.AcpIdentityContext;
 import com.agentclientprotocol.sdk.json.AcpJsonMapper;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import com.agentclientprotocol.sdk.spec.AcpAgentTransport;
@@ -38,6 +40,12 @@ import reactor.core.publisher.Sinks;
  * routing stay in the adapter. Its life is: construct it, {@link #start} it with the factory,
  * feed it messages and forward what it emits, then {@link #closeGracefully()} or
  * {@link #close()} it when the client goes away or the listener shuts down.
+ *
+ * <p>Each inbound message can carry the {@link AcpIdentity} of the network request it came in
+ * ({@link #acceptInbound(JSONRPCMessage, AcpIdentity)}): the user the host's security
+ * authenticated for that HTTP request, or for the WebSocket handshake. The agent handles the
+ * message with it, so a handler sees the user of the request that delivered its message. The
+ * listener decides which requests may use the connection; this class only carries the identity.
  *
  * <p>{@link #acceptInbound} may be called from several threads at once (Streamable HTTP
  * delivers one connection's POSTs on different server threads); the calls are serialized. The
@@ -173,7 +181,25 @@ public final class RemoteAcpConnection {
 	 * queued
 	 */
 	public void acceptInbound(JSONRPCMessage message) {
-		transport.acceptInbound(message);
+		acceptInbound(message, null);
+	}
+
+	/**
+	 * Hands one message from the client to the connection's agent, with the identity of the
+	 * network request it came in, as {@link #acceptInbound(JSONRPCMessage)} does otherwise. The
+	 * agent handles the message, and every handler it calls for it, with that identity.
+	 * @param message the message from the client
+	 * @param identity the user the host authenticated for the request that delivered the message,
+	 * or null for an unauthenticated one
+	 * @throws AcpConnectionException if the connection is closing, or the message cannot be
+	 * queued
+	 */
+	public void acceptInbound(JSONRPCMessage message, @Nullable AcpIdentity identity) {
+		transport.acceptInbound(new Inbound(message, identity));
+	}
+
+	/** A message from the client and the identity of the request that delivered it. */
+	private record Inbound(JSONRPCMessage message, @Nullable AcpIdentity identity) {
 	}
 
 	/**
@@ -250,7 +276,7 @@ public final class RemoteAcpConnection {
 
 		private final Consumer<JSONRPCMessage> outboundConsumer;
 
-		private final Sinks.Many<JSONRPCMessage> inboundSink = Sinks.many().unicast().onBackpressureBuffer();
+		private final Sinks.Many<Inbound> inboundSink = Sinks.many().unicast().onBackpressureBuffer();
 
 		/*
 		 * Streamable HTTP can deliver multiple POST requests for one ACP connection on
@@ -292,7 +318,9 @@ public final class RemoteAcpConnection {
 					return Mono.error(new IllegalStateException("Already started"));
 				}
 				this.inboundSubscription = inboundSink.asFlux()
-					.flatMap(message -> Mono.just(message).transform(handler))
+					.flatMap(inbound -> Mono.just(inbound.message())
+						.transform(handler)
+						.contextWrite(AcpIdentityContext.with(inbound.identity())))
 					.doOnNext(response -> {
 						outboundConsumer.accept(response);
 					})
@@ -304,14 +332,14 @@ public final class RemoteAcpConnection {
 			});
 		}
 
-		void acceptInbound(JSONRPCMessage message) {
-			Assert.notNull(message, "The message can not be null");
+		void acceptInbound(Inbound inbound) {
+			Assert.notNull(inbound.message(), "The message can not be null");
 			if (transportClosing.get()) {
 				throw new AcpConnectionException("Remote ACP connection is closing");
 			}
 			inboundEmitLock.lock();
 			try {
-				Sinks.EmitResult result = inboundSink.tryEmitNext(message);
+				Sinks.EmitResult result = inboundSink.tryEmitNext(inbound);
 				if (result.isFailure()) {
 					throw new AcpConnectionException("Failed to enqueue inbound message: " + result);
 				}

@@ -4,6 +4,7 @@
 
 package com.agentclientprotocol.sdk.agent;
 
+import com.agentclientprotocol.sdk.identity.Attributed;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
 import org.jspecify.annotations.Nullable;
@@ -27,7 +28,8 @@ import org.jspecify.annotations.Nullable;
  * {@link com.agentclientprotocol.sdk.error.AcpCapabilityException} for a capability the client did
  * not advertise (nothing is sent), an {@link com.agentclientprotocol.sdk.spec.AcpError} for an
  * error answer, and an {@link com.agentclientprotocol.sdk.error.AcpTimeoutException} once the
- * agent's request timeout passes. When the SDK cancels the handler, a call blocked at that moment
+ * agent's request timeout passes (for a permission or elicitation request, its
+ * {@code userResponseTimeout} when set). When the SDK cancels the handler, a call blocked at that moment
  * throws {@link java.util.concurrent.CancellationException} and leaves the thread's interrupt flag
  * set.
  *
@@ -62,13 +64,28 @@ public interface SyncSessionClient {
 
 	/**
 	 * Asks the client to let the user approve a tool call ({@code session/request_permission}) and
-	 * waits for the user's choice, within the agent's request timeout. Every client handles this
+	 * waits for the user's choice, within the agent's user response timeout (its request timeout
+	 * unless the builder's {@code userResponseTimeout} is set). Every client handles this
 	 * request, so no capability is checked.
 	 * @param request the session, the tool call and the permission options
 	 * @return the user's choice: the selected option, or a cancelled outcome when the client
 	 * cancelled the prompt turn
 	 */
 	AcpSchema.RequestPermissionResponse requestPermission(AcpSchema.RequestPermissionRequest request);
+
+	/**
+	 * Asks the client to let the user approve a tool call and waits, as {@link #requestPermission}
+	 * does, and returns the answer with who gave it: in process, the user whose application request
+	 * completed the client's answer, who may be someone other than the user of the turn
+	 * ({@code SyncPromptContext.getIdentity()}). The interface's default attributes the answer to no
+	 * one.
+	 * @param request the session, the tool call and the permission options
+	 * @return the user's choice and who made it
+	 */
+	default Attributed<AcpSchema.RequestPermissionResponse> requestPermissionAttributed(
+			AcpSchema.RequestPermissionRequest request) {
+		return new Attributed<>(requestPermission(request), null);
+	}
 
 	/**
 	 * Asks the client to start a command in a new terminal ({@code terminal/create}) and waits for
@@ -127,6 +144,18 @@ public interface SyncSessionClient {
 	 * advertise the request's mode
 	 */
 	AcpSchema.CreateElicitationResponse createElicitation(AcpSchema.CreateElicitationRequest request);
+
+	/**
+	 * Asks the client to collect input from the user and waits, as {@link #createElicitation} does,
+	 * and returns the answer with who gave it, as {@link #requestPermissionAttributed} does. The
+	 * interface's default attributes the answer to no one.
+	 * @param request the elicitation
+	 * @return the user's answer and who gave it
+	 */
+	default Attributed<AcpSchema.CreateElicitationResponse> createElicitationAttributed(
+			AcpSchema.CreateElicitationRequest request) {
+		return new Attributed<>(createElicitation(request), null);
+	}
 
 	/**
 	 * Tells the client that the outside interaction of a URL-mode elicitation has finished

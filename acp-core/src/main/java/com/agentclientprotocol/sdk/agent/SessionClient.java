@@ -4,6 +4,7 @@
 
 package com.agentclientprotocol.sdk.agent;
 
+import com.agentclientprotocol.sdk.identity.Attributed;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
 import reactor.core.publisher.Mono;
@@ -30,7 +31,8 @@ import reactor.core.publisher.Mono;
  * files, any terminal method, an elicitation mode) fails with
  * {@link com.agentclientprotocol.sdk.error.AcpCapabilityException} without being sent. An error
  * answer fails the {@code Mono} with {@link com.agentclientprotocol.sdk.spec.AcpError}, and no
- * answer within the agent's request timeout with a {@link java.util.concurrent.TimeoutException}.
+ * answer within the agent's request timeout (for a permission or elicitation request, its
+ * {@code userResponseTimeout} when set) with a {@link java.util.concurrent.TimeoutException}.
  * Nothing is sent until the {@code Mono} is subscribed, and a request still waiting when the SDK
  * cancels the prompt handler is cancelled with it. The requests carry their own session ID, which
  * should be the prompt's ({@link PromptContext#getSessionId()}).
@@ -68,12 +70,41 @@ public interface SessionClient {
 	/**
 	 * Asks the client to let the user approve a tool call ({@code session/request_permission}). The
 	 * request describes the tool call and the options to choose from; every client handles this
-	 * request, so no capability is checked.
+	 * request, so no capability is checked. During a prompt turn whose request named a caller
+	 * ({@link com.agentclientprotocol.sdk.spec.AcpCaller}), the request is sent with that caller added
+	 * to its {@code _meta}, unless it names one already; the response's {@code _meta} names whoever
+	 * answered, as the client put it there.
 	 * @param request the session, the tool call and the permission options
 	 * @return a {@code Mono} emitting the user's choice: the selected option, or a cancelled
 	 * outcome when the client cancelled the prompt turn
 	 */
 	Mono<AcpSchema.RequestPermissionResponse> requestPermission(AcpSchema.RequestPermissionRequest request);
+
+	/**
+	 * Asks the client to let the user approve a tool call, as {@link #requestPermission} does (with the
+	 * turn's caller added), and
+	 * emits the answer with who gave it: in process, the user whose application request completed
+	 * the client's answer ({@code AcpReply}), who may be someone other than the user of the turn
+	 * that asked. The interface's default attributes the answer to no one.
+	 * @param request the session, the tool call and the permission options
+	 * @return a {@code Mono} emitting the user's choice and who made it
+	 */
+	default Mono<Attributed<AcpSchema.RequestPermissionResponse>> requestPermissionAttributed(
+			AcpSchema.RequestPermissionRequest request) {
+		return requestPermission(request).map(response -> new Attributed<>(response, null));
+	}
+
+	/**
+	 * Asks the client to collect input from the user, as {@link #createElicitation} does, and emits
+	 * the answer with who gave it, as {@link #requestPermissionAttributed} does. The interface's
+	 * default attributes the answer to no one.
+	 * @param request the elicitation
+	 * @return a {@code Mono} emitting the user's answer and who gave it
+	 */
+	default Mono<Attributed<AcpSchema.CreateElicitationResponse>> createElicitationAttributed(
+			AcpSchema.CreateElicitationRequest request) {
+		return createElicitation(request).map(response -> new Attributed<>(response, null));
+	}
 
 	/**
 	 * Asks the client to start a command in a new terminal ({@code terminal/create}). The client
@@ -125,7 +156,9 @@ public interface SessionClient {
 	/**
 	 * Asks the client to collect structured input from the user ({@code elicitation/create}),
 	 * either with a form built from a schema or by sending the user to a URL. The client must have
-	 * advertised the request's mode in its elicitation capabilities.
+	 * advertised the request's mode in its elicitation capabilities. Like
+	 * {@link #requestPermission}, it carries the prompt turn's caller in its {@code _meta} unless it
+	 * names one already.
 	 * @param request the elicitation, made with {@link AcpSchema.CreateElicitationRequest#form} or
 	 * {@link AcpSchema.CreateElicitationRequest#url}
 	 * @return a {@code Mono} emitting the user's answer: accept (with the form content), decline or

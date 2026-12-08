@@ -7,6 +7,8 @@ package com.agentclientprotocol.sdk.agent;
 import java.util.Optional;
 
 import com.agentclientprotocol.sdk.capabilities.NegotiatedCapabilities;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
+import com.agentclientprotocol.sdk.spec.AcpCaller;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
 import org.jspecify.annotations.Nullable;
 
@@ -19,8 +21,10 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>It offers the same calls as {@link PromptContext}, at the same two levels (the convenience
  * calls here, the protocol calls on {@link #client()}), and blocks on that context's {@code Mono}s
- * ({@link #async()} returns it). It adds {@link #tryReadFile(String)}, and
- * {@link #askChoice(String, String...)} returns an {@link Optional}. Blocking is safe here because
+ * ({@link #async()} returns it), so the permission and elicitation requests of a turn whose
+ * request named a caller carry that caller, as {@link PromptContext} describes. It adds
+ * {@link #tryReadFile(String)}, and {@link #askChoice(String, String...)} returns an
+ * {@link Optional}. Blocking is safe here because
  * synchronous handlers run on the builder's handler executor
  * ({@link AcpAgent.SyncAgentBuilder#handlerExecutor}), not on the transport's thread.
  *
@@ -40,7 +44,8 @@ import org.jspecify.annotations.Nullable;
  * throws {@link com.agentclientprotocol.sdk.error.AcpCapabilityException} without sending anything;
  * check {@link #getClientCapabilities()} first. An error answer throws
  * {@link com.agentclientprotocol.sdk.spec.AcpError}. A call has no time limit of its own: a request
- * waits at most the agent's request timeout and then throws
+ * waits at most the agent's request timeout (for a permission or elicitation request, its
+ * {@code userResponseTimeout} when set) and then throws
  * {@link com.agentclientprotocol.sdk.error.AcpTimeoutException}, whose cause is the
  * {@link java.util.concurrent.TimeoutException}. When the SDK cancels the handler (after the
  * cancel grace period, or for a {@code $/cancel_request}), it interrupts the handler's thread, and
@@ -156,6 +161,31 @@ public interface SyncPromptContext {
 	 * @return the session ID from the prompt request
 	 */
 	String getSessionId();
+
+	/**
+	 * Returns the caller of this turn: the person the prompt request names in its {@code _meta}
+	 * ({@code AcpCaller.fromMeta(request.meta())}), whom the turn's permission and elicitation
+	 * requests carry to the client. An agent that is itself the client of another agent passes it
+	 * on in the {@code _meta} of the prompt it sends there, as
+	 * {@link com.agentclientprotocol.sdk.forward.AcpForwarder} does.
+	 * @return the turn's caller, or {@code null} when the prompt request names none
+	 * @since 0.83.0
+	 */
+	@Nullable AcpCaller getCaller();
+
+	/**
+	 * Returns the user this turn is for, as the host's security authenticated them: in process, the
+	 * user of the application request that sent the prompt; over HTTP, the user of the request that
+	 * delivered it. It is not on the wire and not the declared {@link #getCaller() caller}. Use it to
+	 * choose per-user resources for the turn, such as the downstream client, credentials or
+	 * workspace of an agentic CLI, which the identity itself cannot enter. The interface's default
+	 * returns null.
+	 * @return the turn's identity, or {@code null} over stdio and for an unauthenticated request
+	 * @since 0.83.0
+	 */
+	default @Nullable AcpIdentity getIdentity() {
+		return null;
+	}
 
 	/**
 	 * Sends text to the client as an agent message chunk, the visible reply of this prompt's

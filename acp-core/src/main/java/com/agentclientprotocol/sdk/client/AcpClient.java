@@ -12,7 +12,6 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -22,10 +21,11 @@ import com.agentclientprotocol.sdk.error.AcpProtocolException;
 import com.agentclientprotocol.sdk.spec.AcpClientSession;
 import com.agentclientprotocol.sdk.spec.AcpClientTransport;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
-import com.agentclientprotocol.sdk.spec.AcpSession;
 import com.agentclientprotocol.sdk.spec.ExtensionMethods;
 import com.agentclientprotocol.sdk.util.Assert;
+import com.agentclientprotocol.sdk.util.HandlerContexts;
 import com.agentclientprotocol.sdk.util.HandlerFailures;
+import com.agentclientprotocol.sdk.identity.AcpIdentityCapture;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -99,7 +99,10 @@ import reactor.core.scheduler.Schedulers;
  *
  * <p>Requests wait at most 60 seconds unless the builder's {@code requestTimeout} says otherwise.
  * A prompt is the exception: its answer comes only at the end of its turn, so it waits as long as
- * the turn takes unless the builder's {@code promptTimeout} sets a limit. When a timeout passes, or
+ * the turn takes unless the builder's {@code promptTimeout} sets a limit. The requests that set up a
+ * session ({@code session/new}, {@code session/load}, {@code session/resume}, {@code session/fork})
+ * can be given a longer limit of their own with {@code sessionSetupTimeout}, for an agent slow to
+ * start a session. When a timeout passes, or
  * the caller disposes a request's {@code Mono}, the client sends the agent a
  * {@code $/cancel_request} and the call fails; a Java agent then cancels the handler, which for a
  * prompt ends the turn. To stop a turn and still receive its answer, pass a
@@ -208,13 +211,8 @@ public interface AcpClient {
 
 		private final AcpClientTransport transport;
 
-		/** The SDK's one default request timeout, the same as the agent builders'. */
-		private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(60);
-
-		private Duration requestTimeout = DEFAULT_REQUEST_TIMEOUT;
-
-		/** How long a prompt turn may take; null for no limit (the default). */
-		private @Nullable Duration promptTimeout;
+		/** The request, prompt and session setup timeouts. */
+		private ClientTimeouts timeouts = ClientTimeouts.DEFAULTS;
 
 		private AcpSchema.@Nullable ClientCapabilities clientCapabilities;
 
@@ -234,6 +232,9 @@ public interface AcpClient {
 
 		private @Nullable Function<AcpSchema.CreateElicitationRequest, Mono<AcpSchema.CreateElicitationResponse>> createElicitationHandler;
 
+		/** Reads the signed-in user when the application sends; null for none. */
+		private @Nullable AcpIdentityCapture identityCapture;
+
 		private AsyncSpec(AcpClientTransport transport) {
 			Assert.notNull(transport, "Transport must not be null");
 			this.transport = transport;
@@ -245,14 +246,14 @@ public interface AcpClient {
 		 * {@link java.util.concurrent.TimeoutException} and the client sends the agent a
 		 * {@code $/cancel_request}; a Java agent then cancels the handler. Default: 60 seconds, as for the agent builders.
 		 * {@code session/prompt} is not bound by it, since its answer comes only at the end of the
-		 * turn; see {@code promptTimeout}.
+		 * turn; see {@code promptTimeout}. The requests that set up a session wait
+		 * {@code sessionSetupTimeout} instead when it is set.
 		 * @param requestTimeout the timeout
 		 * @return this builder
 		 * @throws IllegalArgumentException if {@code requestTimeout} is null
 		 */
 		public AsyncSpec requestTimeout(Duration requestTimeout) {
-			Assert.notNull(requestTimeout, "Request timeout must not be null");
-			this.requestTimeout = requestTimeout;
+			this.timeouts = this.timeouts.withRequestTimeout(requestTimeout);
 			return this;
 		}
 
@@ -269,9 +270,49 @@ public interface AcpClient {
 		 * @throws IllegalArgumentException if {@code promptTimeout} is null or negative
 		 */
 		public AsyncSpec promptTimeout(Duration promptTimeout) {
-			Assert.notNull(promptTimeout, "Prompt timeout must not be null");
-			Assert.isTrue(!promptTimeout.isNegative(), "Prompt timeout must not be negative");
-			this.promptTimeout = promptTimeout.isZero() ? null : promptTimeout;
+			this.timeouts = this.timeouts.withPromptTimeout(promptTimeout);
+			return this;
+		}
+
+		/**
+		 * Sets how long the client waits for the agent to answer a request that sets up a session:
+		 * {@code session/new}, {@code session/load}, {@code session/resume} and
+		 * {@code session/fork}, in place of the request timeout. An agent that starts a process or
+		 * a model connection for each session can take longer to answer them than anything else,
+		 * for example an agentic CLI started through {@code npx} for the first time, which
+		 * downloads it; raising only this limit keeps the request timeout short for the other
+		 * calls. When it passes, the call fails with a {@link java.util.concurrent.TimeoutException}
+		 * and the client sends the agent a {@code $/cancel_request}, as with the request timeout.
+		 * Default: not set, so these requests wait the request timeout. {@link Duration#ZERO} means
+		 * no limit.
+		 * @param sessionSetupTimeout how long a session setup request waits for its answer, or
+		 * {@link Duration#ZERO} for no limit
+		 * @return this builder
+		 * @throws IllegalArgumentException if {@code sessionSetupTimeout} is null or negative
+		 */
+		public AsyncSpec sessionSetupTimeout(Duration sessionSetupTimeout) {
+			this.timeouts = this.timeouts.withSessionSetupTimeout(sessionSetupTimeout);
+			return this;
+		}
+
+		/**
+		 * Sets how the client reads the signed-in user when the application sends: each call asks
+		 * {@code capture} when it starts (a reactive call when subscribed, from its Reactor context
+		 * first, then on the subscribing thread), unless the call's Reactor context or the thread
+		 * already carries an identity ({@link com.agentclientprotocol.sdk.identity.AcpIdentityContext}).
+		 * The identity found goes beside the message to an in-process agent, and the caller derived
+		 * from it into the {@code _meta} of the session requests ({@link com.agentclientprotocol.sdk.spec.AcpCaller#of}) over any
+		 * transport. An {@link com.agentclientprotocol.sdk.spec.AcpReply} completed without naming
+		 * its answerer asks it too. The framework integrations set it when the framework's
+		 * security is present. Default: none, so only an identity in the call's context or the
+		 * thread's is used.
+		 * @param capture the capture
+		 * @return this builder
+		 * @throws IllegalArgumentException if {@code capture} is null
+		 */
+		public AsyncSpec identityCapture(AcpIdentityCapture capture) {
+			Assert.notNull(capture, "The identity capture must not be null");
+			this.identityCapture = capture;
 			return this;
 		}
 
@@ -869,11 +910,10 @@ public interface AcpClient {
 				handlers.put(AcpSchema.METHOD_ELICITATION_CREATE, rawHandler);
 			}
 
-			// Create session with request and notification handlers
-			AcpSession session = new AcpClientSession(requestTimeout, transport, handlers, notifications,
-					Function.identity());
-
-			return new AcpAsyncClient(session, transport, capabilities, clientInfo, advertised, promptTimeout);
+			// The session, with the request and notification handlers, applies the request timeout
+			return new AcpAsyncClient(new AcpClientSession(timeouts.requestTimeout(), transport, handlers,
+					notifications, Function.identity(), identityCapture), transport, capabilities, clientInfo,
+					advertised, timeouts);
 		}
 
 		/**
@@ -943,30 +983,13 @@ public interface AcpClient {
 		}
 
 		/**
-		 * Converts a sync request handler to an async request handler.
-		 * Follows the MCP SDK pattern of wrapping sync handlers with Mono.fromCallable()
-		 * and scheduling on the handler executor to prevent blocking the event loop.
-		 *
-		 * @param <T> The response type
-		 * @param syncHandler The synchronous handler to convert
-		 * @return An async handler that wraps the sync handler
-		 */
-		private <T> AcpClientSession.RequestHandler<T> fromSync(SyncRequestHandler<T> syncHandler) {
-			return params -> onSyncHandlerThread(() -> syncHandler.handle(params));
-		}
-
-		/** Runs a sync handler on the handler executor, so it may block. */
-		private <T> Mono<T> onSyncHandlerThread(Callable<T> handler) {
-			return Mono.fromCallable(HandlerFailures.guard(handler)).subscribeOn(this.handlerScheduler);
-		}
-
-		/**
 		 * Sets how long the client waits for the agent to answer a request: {@code initialize},
 		 * session calls and extension requests. When it passes, the call fails with a
 		 * {@link java.util.concurrent.TimeoutException} and the client sends the agent a
 		 * {@code $/cancel_request}; a Java agent then cancels the handler. Default: 60 seconds, as for the agent builders.
 		 * {@code session/prompt} is not bound by it, since its answer comes only at the end of the
-		 * turn; see {@code promptTimeout}.
+		 * turn; see {@code promptTimeout}. The requests that set up a session wait
+		 * {@code sessionSetupTimeout} instead when it is set.
 		 * @param requestTimeout the timeout
 		 * @return this builder
 		 * @throws IllegalArgumentException if {@code requestTimeout} is null
@@ -990,6 +1013,36 @@ public interface AcpClient {
 		 */
 		public SyncSpec promptTimeout(Duration promptTimeout) {
 			asyncSpec.promptTimeout(promptTimeout);
+			return this;
+		}
+
+		/**
+		 * Sets how long the client waits for the agent to answer a request that sets up a session:
+		 * {@code session/new}, {@code session/load}, {@code session/resume} and
+		 * {@code session/fork}, in place of the request timeout, as
+		 * {@link AsyncSpec#sessionSetupTimeout} describes. Default: not set, so these requests wait
+		 * the request timeout. {@link Duration#ZERO} means no limit.
+		 * @param sessionSetupTimeout how long a session setup request waits for its answer, or
+		 * {@link Duration#ZERO} for no limit
+		 * @return this builder
+		 * @throws IllegalArgumentException if {@code sessionSetupTimeout} is null or negative
+		 */
+		public SyncSpec sessionSetupTimeout(Duration sessionSetupTimeout) {
+			asyncSpec.sessionSetupTimeout(sessionSetupTimeout);
+			return this;
+		}
+
+		/**
+		 * Sets how the client reads the signed-in user when the application sends: each call asks
+		 * {@code capture} on the calling thread, unless the thread already runs for an identity
+		 * ({@link com.agentclientprotocol.sdk.identity.AcpIdentityContext#current()}), as
+		 * {@link AsyncSpec#identityCapture} describes.
+		 * @param capture the capture
+		 * @return this builder
+		 * @throws IllegalArgumentException if {@code capture} is null
+		 */
+		public SyncSpec identityCapture(AcpIdentityCapture capture) {
+			asyncSpec.identityCapture(capture);
 			return this;
 		}
 
@@ -1050,7 +1103,7 @@ public interface AcpClient {
 		public SyncSpec readTextFileHandler(
 				Function<AcpSchema.ReadTextFileRequest, AcpSchema.ReadTextFileResponse> handler) {
 			Assert.notNull(handler, "Read text file handler must not be null");
-			asyncSpec.readTextFileHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.readTextFileHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1067,7 +1120,7 @@ public interface AcpClient {
 		public SyncSpec writeTextFileHandler(
 				Function<AcpSchema.WriteTextFileRequest, AcpSchema.WriteTextFileResponse> handler) {
 			Assert.notNull(handler, "Write text file handler must not be null");
-			asyncSpec.writeTextFileHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.writeTextFileHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1094,7 +1147,7 @@ public interface AcpClient {
 		public SyncSpec requestPermissionHandler(
 				Function<AcpSchema.RequestPermissionRequest, AcpSchema.RequestPermissionResponse> handler) {
 			Assert.notNull(handler, "Request permission handler must not be null");
-			asyncSpec.requestPermissionHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.requestPermissionHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1111,7 +1164,7 @@ public interface AcpClient {
 		public SyncSpec createTerminalHandler(
 				Function<AcpSchema.CreateTerminalRequest, AcpSchema.CreateTerminalResponse> handler) {
 			Assert.notNull(handler, "Create terminal handler must not be null");
-			asyncSpec.createTerminalHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.createTerminalHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1126,7 +1179,7 @@ public interface AcpClient {
 		public SyncSpec terminalOutputHandler(
 				Function<AcpSchema.TerminalOutputRequest, AcpSchema.TerminalOutputResponse> handler) {
 			Assert.notNull(handler, "Terminal output handler must not be null");
-			asyncSpec.terminalOutputHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.terminalOutputHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1141,7 +1194,7 @@ public interface AcpClient {
 		public SyncSpec releaseTerminalHandler(
 				Function<AcpSchema.ReleaseTerminalRequest, AcpSchema.ReleaseTerminalResponse> handler) {
 			Assert.notNull(handler, "Release terminal handler must not be null");
-			asyncSpec.releaseTerminalHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.releaseTerminalHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1157,7 +1210,7 @@ public interface AcpClient {
 		public SyncSpec waitForTerminalExitHandler(
 				Function<AcpSchema.WaitForTerminalExitRequest, AcpSchema.WaitForTerminalExitResponse> handler) {
 			Assert.notNull(handler, "Wait for terminal exit handler must not be null");
-			asyncSpec.waitForTerminalExitHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.waitForTerminalExitHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1172,7 +1225,7 @@ public interface AcpClient {
 		public SyncSpec killTerminalHandler(
 				Function<AcpSchema.KillTerminalCommandRequest, AcpSchema.KillTerminalCommandResponse> handler) {
 			Assert.notNull(handler, "Kill terminal handler must not be null");
-			asyncSpec.killTerminalHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.killTerminalHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1189,7 +1242,7 @@ public interface AcpClient {
 		public SyncSpec createElicitationHandler(
 				Function<AcpSchema.CreateElicitationRequest, AcpSchema.CreateElicitationResponse> handler) {
 			Assert.notNull(handler, "Create elicitation handler must not be null");
-			asyncSpec.createElicitationHandler(request -> onSyncHandlerThread(() -> handler.apply(request)));
+			asyncSpec.createElicitationHandler(request -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(request)));
 			return this;
 		}
 
@@ -1282,9 +1335,10 @@ public interface AcpClient {
 		 * @throws IllegalArgumentException if {@code method} or {@code handler} is null
 		 */
 		public <T> SyncSpec requestHandler(String method, SyncRequestHandler<T> handler) {
-			Assert.notNull(method, "Method must not be null");
+			// The method is checked by the asynchronous setter, with the same message.
 			Assert.notNull(handler, "Handler must not be null");
-			asyncSpec.requestHandler(method, fromSync(handler));
+			asyncSpec.requestHandler(method,
+					params -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.handle(params)));
 			return this;
 		}
 
@@ -1327,7 +1381,7 @@ public interface AcpClient {
 		public <T> SyncSpec extRequestHandler(String method, TypeRef<T> paramsType, Function<T, ?> handler) {
 			Assert.notNull(handler, "Handler must not be null");
 			asyncSpec.extRequestHandler(method, paramsType,
-					params -> onSyncHandlerThread(() -> handler.apply(params)));
+					params -> HandlerContexts.onScheduler(this.handlerScheduler, () -> handler.apply(params)));
 			return this;
 		}
 

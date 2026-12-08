@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.concurrent.TimeoutException;
 
 import com.agentclientprotocol.sdk.annotation.UnstableAcpApi;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
 import com.agentclientprotocol.sdk.util.AcpSchedulers;
@@ -188,6 +189,17 @@ public class AcpSyncClient implements AutoCloseable {
 	 */
 	public com.agentclientprotocol.sdk.capabilities.@Nullable NegotiatedCapabilities getAgentCapabilities() {
 		return this.delegate.getAgentCapabilities();
+	}
+
+	/**
+	 * Returns who a call sent now from this thread would be sent for: the identity this thread runs
+	 * for, or else the one the client's {@link com.agentclientprotocol.sdk.identity.AcpIdentityCapture}
+	 * reads from this thread, as {@link AcpAsyncClient#currentIdentity()} describes. Use it to
+	 * remember the sender of a call that another thread will send later.
+	 * @return the identity, or null when a call sent now would carry none
+	 */
+	public @Nullable AcpIdentity currentIdentity() {
+		return this.delegate.currentIdentity();
 	}
 
 	// --------------------------
@@ -440,8 +452,15 @@ public class AcpSyncClient implements AutoCloseable {
 	 * reason {@code cancelled}. Send the next prompt on the session once that answer has arrived:
 	 * until then the agent refuses it (ACP v1, prompt turn, Cancellation).
 	 *
-	 * <p>Returns once the notification has been handed to the transport, so it can be called from
-	 * another thread while {@link #prompt} blocks.
+	 * <p>The client also answers every {@code session/request_permission} request of the session it
+	 * is still handling with the {@code cancelled} outcome, as ACP requires, and stops its
+	 * permission handler, only after the transport has taken the notification: the agent receives
+	 * {@code session/cancel} before those answers, so an agent that resumes on an answer already
+	 * knows its turn was cancelled ({@link AcpAsyncClient#cancel}).
+	 *
+	 * <p>Returns once the notification has been handed to the transport and the pending permission
+	 * requests have been answered, so it can be called from another thread while {@link #prompt}
+	 * blocks.
 	 * @param notification the session ID
 	 * @see AcpSchema#METHOD_SESSION_CANCEL
 	 */

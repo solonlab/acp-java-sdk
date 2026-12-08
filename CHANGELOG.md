@@ -7,7 +7,368 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Breaking changes in this release are marked **Breaking**; pre-1.0, they come without compatibility shims.
+### Added
+
+- **`AcpForwarder.builder()` with `_meta` filters for each direction.** `upstreamMeta(filter)` changes the `_meta` of a
+  downstream permission request on its way up; `downstreamMeta(filter)` that of the prompt given to `forward` and of
+  the upstream permission answer on their way down. Each filter is a `UnaryOperator<Map<String, Object>>`; the caller
+  entry stays the forwarder's (a filter neither sees nor sets it), and an empty result sends no `_meta`.
+  **By default only W3C trace context (`traceparent`, `tracestate`, `baggage`, `AcpForwarder.TRACE_CONTEXT_KEYS`) goes
+  up** with a downstream permission request, beside the caller entry, so a downstream agent (often a CLI) cannot put a
+  key there that the upstream client reads as the application's own, such as an approval. `AcpForwarder.onlyKeys(..)`
+  allows more, `UnaryOperator.identity()` lets everything through, and `AcpForwarder.withoutKeys(..)` removes keys
+  (for example from what goes down: `downstreamMeta(AcpForwarder.withoutKeys("myapp/internal"))`). The builder also
+  takes the out-of-turn update handler and the `Audit` of the `create` overloads, which remain.
+- **`sessionSetupTimeout` on the client builders, for an agent slow to start a session.** `AcpClient.async(..)` and
+  `AcpClient.sync(..)` take `sessionSetupTimeout(Duration)`: how long `session/new`, `session/load`, `session/resume`
+  and `session/fork` wait for their answers in place of the request timeout, for an agentic CLI started through `npx`
+  for the first time, which can take minutes, while every other request keeps the short request timeout. Unset, they
+  wait the request timeout, as before; `Duration.ZERO` means no limit. The framework integrations map
+  `spring.acp.client.session-setup-timeout`, `quarkus.acp.client.session-setup-timeout` and
+  `acp.client.session-setup-timeout` onto it, through the new `AcpClientSettings.sessionSetupTimeout` (`session-setup-timeout`
+  for `AcpClientSettings.from`).
+- **`AcpTurnQueue.cancelRunning(sessionId)` stops a session's running turn and leaves its waiting turns queued**, for
+  a "Stop" button: the running turn is stopped with `session/cancel`, as `QueuedTurn.cancel()` stops it, and ends with
+  the agent's answer; the waiting turns then run in order. It returns whether the session had a running turn (also
+  one already asked to stop, which is not asked again). It replaces filtering `turns(sessionId)` for `RUNNING` and
+  calling `cancel()`.
+
+### Changed
+
+- **Breaking, acp-integration:** `AcpClientSettings` has a new component, `sessionSetupTimeout`, after `promptTimeout`,
+  so its canonical constructor takes one more argument. Build the settings with `AcpClientSettings.builder()`, which is
+  unchanged apart from the new `sessionSetupTimeout(..)`.
+
+### Fixed
+
+- **`cancel` sends `session/cancel` before it answers the pending permission requests.** `AcpAsyncClient.cancel` and
+  `AcpSyncClient.cancel` (and a `prompt(request, stop)` whose signal is cancelled) answered the session's pending
+  `session/request_permission` requests `cancelled` first and sent the notification after, so an agent could resume
+  from that answer before it learned its turn was cancelled and end it `end_turn`, as a CLI behind an `AcpForwarder`
+  did. The client now hands `session/cancel` to the transport first and answers the requests once the transport has
+  taken it, so the agent receives the cancel before the answers on every transport, and a Java agent ends the turn
+  `cancelled`. The returned `Mono` completes, and the synchronous call returns, once both are done.
+
+## [0.83.0] - 2026-12-02
+
+### Known issues
+
+- **Spring WebFlux on Jetty:** Jetty's connection idle timeout still closes an ACP WebSocket after 30 seconds
+  without traffic. Set `server.jetty.connection-idle-timeout` (for example `30m`), or use Reactor Netty, the
+  default for WebFlux.
+- The outbound queues of the stdio transports and the WebSocket client are still unbounded. Bounded outbound
+  queues are planned for a later release.
+- **Session ownership:** `AcpSessionOwners` keeps each owner in memory until `session/delete`; a session loaded but
+  never created by this agent admits any user unless the application records its owner
+  (`AcpSessionOwners.record`); in process, where one connection serves every user, `$/cancel_request` is not
+  checked against the user of the request it cancels (over HTTP a connection belongs to one user).
+
+### Added
+
+- **The signed-in user reaches the agent's handlers, per message: `AcpIdentity`, in acp-core
+  (`com.agentclientprotocol.sdk.identity`).** An identity is a subject, a nullable issuer, the user's authorities and
+  the security framework's own object for the user (Spring Security's `Authentication`, Quarkus's `SecurityIdentity`,
+  Micronaut's `Authentication`, or a plain `Principal`); two identities are equal when issuer and subject are. The SDK
+  carries it beside each message inside the JVM, never on the wire: the in-memory transport and the HTTP endpoint hand
+  each inbound message to the agent with its own identity, whichever thread delivers it,
+  notifications (`session/cancel` too), and the calls the agent makes during the turn. A handler reads it from its
+  Reactor context (`AcpIdentityContext.read(ctx)`), from `PromptContext.getIdentity()` /
+  `SyncPromptContext.getIdentity()`, or on a synchronous handler's thread from `AcpIdentityContext.current()`.
+  Over stdio, and for an unauthenticated request, there is none and nothing changes.
+- **In process, the client captures the user when it sends: `AcpIdentityCapture`.** Set it with
+  `AcpClient.sync(..).identityCapture(capture)` (or `async`); a synchronous call asks it on the calling thread, a
+  reactive one when subscribed, from its Reactor context first. An identity already in the call's context
+  (`contextWrite(AcpIdentityContext.with(identity))`) or on the thread (`AcpIdentityContext.callAs(identity, ..)`),
+  such as an agent handler's, wins. One client connection serves every user of the application, and each message goes
+  as the user of the request that sent it. A `prompt(request, stop)` cancels as the prompt's user, from any thread.
+  `AcpAsyncClient.currentIdentity()` and `AcpSyncClient.currentIdentity()` return who a call sent now from this thread
+  would go as (the thread's identity, else the capture's), so code that sends later from another thread can send as
+  that user (`AcpIdentityContext.runAs`); `AcpIdentityContext.resolveOnThread(capture)` is the same lookup. A call
+  decided to be for no one (`AcpIdentityContext.put(context, null)`, `callAs(null, ..)`, `runAs(null, ..)`) goes for no
+  one: the client asks no capture for it, so the thread that happens to send it cannot lend it a user.
+- **On the agent side, a framework adapter puts the user into the framework's security context: `AcpIdentityScope`.**
+  Set it with `identityScope(scope)` on `AcpAgent.AsyncAgentBuilder`, `AcpAgent.SyncAgentBuilder` or
+  `AcpAgentSupport.Builder`: a synchronous handler runs inside `scope.open(identity)` on its own thread, closed after,
+  also for a message for no one; a reactive handler's `Mono`, the `Mono` an annotated handler method returns, and the
+  calls a synchronous handler blocks on are subscribed with `scope.contextWith(..)` and the message's identity.
+- **The person who answers a permission request is told apart from the turn's user: `AcpReply` and `Attributed`.** A
+  client's permission or elicitation handler returns an `AcpReply` (`reply.asMono()` or `reply.await()`), and the
+  application completes it where the person answers, on that person's own request: `reply.complete(answer)` reads the
+  answerer there (the thread's identity, else the client's capture), or `complete(answer, identity)` names them. The
+  answer travels with that identity, and the client adds the caller derived from it to the answer's `_meta`. The agent
+  reads both with `requestPermissionAttributed(..)` and `createElicitationAttributed(..)`, new default methods of
+  `AcpAsyncAgent`, `SessionClient` and `SyncSessionClient`, which return an `Attributed` answer (`value()`,
+  `identity()`), while `getIdentity()` stays the turn's. `AcpAgentSession.sendRequestAttributed(..)` is the session's
+  form.
+- **Sessions belong to their creator: `AcpSessionAccess` and `AcpSessionOwners`.** The agent records the identity of
+  the `session/new` (and `session/fork`) request that created a session, and asks `AcpSessionAccess` before every
+  session-scoped request (a `session/` method whose params name a `sessionId`) and every `session/cancel`. The default,
+  `AcpSessionAccess.ownerOnly()`, admits the owner (same issuer and subject), and anyone on a session without a
+  recorded owner (created without an identity, as over stdio, or not created through this agent). A denied request is
+  answered `-32002` (Resource not found) with data `{"sessionId": ...}` and its handler is not called, so a session one
+  may not use reads as one that does not exist; a denied `session/cancel` is dropped with a WARN. An application whose
+  people share a conversation plugs in membership with `sessionAccess(..)` on the agent builders, or
+  `sessionOwners(new AcpSessionOwners(check))` there and on `AcpAgentSupport.Builder`; an `AcpSessionOwners` is the
+  record of owners with its check, which an annotated agent's factory shares between its connections, and which an
+  application seeds with the owners of sessions it restores. `AcpAgentSession` takes it in a new constructor. A deleted session's owner is forgotten; a closed one keeps it. The record lives in memory:
+  an agent that serves many sessions without deleting them holds one entry for each.
+- **The caller is derived from the signed-in user: `AcpCaller.of(identity)`.** A client that sends with an identity
+  adds `{"id": subject, "attributes": {"issuer": ...}}` (issuer only when there is one; nothing else of the identity) to
+  the `_meta` of `session/new`, `session/load`, `session/resume`, `session/fork` and `session/prompt`, and of a
+  permission or elicitation answer, unless the message names a caller. So the user reaches a downstream agent and an
+  agentic CLI, whose processes the identity cannot enter. A caller stays the client's claim: no "verified" flag, never
+  authentication.
+- **Who sent a request, as the client declares it: `AcpCaller`, in acp-core (`com.agentclientprotocol.sdk.spec`).** A
+  client names the person a request or response is for in its `_meta`, under `"agentclientprotocol.com/java-sdk/caller"`,
+  as `{"id":...,"name":...,"attributes":{...}}` (`name` and `attributes` left out when empty); the wire format beyond
+  `_meta` does not change. `caller.addToMeta(meta)` returns a new `_meta` with the caller added, and
+  `AcpCaller.fromMeta(meta)` reads one back, leniently: a missing or malformed caller is empty, never an error.
+- **A prompt turn passes its caller on.** During a turn whose `PromptRequest` names a caller, every permission request
+  (`askPermission`, `askChoice`, `client().requestPermission`) and elicitation (`client().createElicitation`) the agent
+  sends through its `PromptContext` or `SyncPromptContext` carries that caller in its `_meta`, unless the request names
+  one itself. File, terminal and extension requests go as given. The answer's `_meta` is the client's: read the
+  answerer with `AcpCaller.fromMeta(response.meta())`, which may be someone other than the turn's caller.
+- **Annotated handlers receive the user and the caller.** A handler method of an `@AcpAgent` can take an `AcpIdentity`
+  or `java.security.Principal` parameter (the message's signed-in user, or null; the `Principal` is the framework's
+  own object when it is one) and an `AcpCaller` parameter (the request's declared caller, or null), extension handlers
+  included. The SDK does not reconcile the two. A framework integration registers `NativeIdentityResolver` for its own
+  type (`new NativeIdentityResolver(Authentication.class)`). `AcpInvocationContext` has `getIdentity()`,
+  `getPrincipal()` and `getCaller()`, and its builder `identity(..)`; the default resolvers add `AcpIdentityResolver`,
+  `PrincipalResolver` and `AcpCallerResolver`. `ArgumentResolverComposite.getResolver(parameter)` is public.
+- **Spring Boot: Spring Security's user reaches the agent.** With `spring-security-core` on the classpath,
+  `AcpSecurityAutoConfiguration` captures the user of the sending request for the in-process client (from the
+  configured `SecurityContextHolderStrategy`, and `ReactiveSecurityContextHolder` for a reactive call), maps each HTTP
+  request's `Authentication` (servlet and WebFlux hosts) to the identity of its message, and runs each handler with the
+  message's `Authentication` in the `SecurityContextHolder` and the `ReactiveSecurityContextHolder`, cleared after, so
+  `@PreAuthorize` on the `@AcpAgent` bean works (with `@EnableMethodSecurity`). A handler method takes an
+  `Authentication` parameter, or an `@AuthenticationPrincipal` one. An application declares an
+  `AcpAuthenticationMapper` to set the issuer, and an `AcpSessionAccess` bean for session membership; the agent
+  autoconfiguration applies `AcpIdentityScope` and `AcpSessionAccess` beans. `acp-integration` has the
+  framework-neutral `AcpIdentityMapper` and `AcpListeners.endpoint(settings, factory, mapper)`.
+- **Quarkus: Quarkus security's user reaches the agent.** When the application has Quarkus security (the
+  `io.quarkus.security` capability: `quarkus-security` or any authentication extension), the extension captures the
+  `SecurityIdentity` of the sending request for the in-process client (from `CurrentIdentityAssociation`, the concrete
+  identity, never the request-scoped proxy; on the event loop without blocking, through `getDeferredIdentity()`), maps
+  each HTTP request's `SecurityIdentity` on the Vert.x route to the identity of its message, and runs each handler in a
+  CDI request context of its own whose `CurrentIdentityAssociation` holds the message's `SecurityIdentity`,
+  terminated after, so `@RolesAllowed` on the `@AcpAgent` bean and an injected `SecurityIdentity` work. A handler
+  method takes a `SecurityIdentity` parameter, and its `Principal` parameter is the security identity's principal.
+  The default `AcpSecurityIdentityMapper` (in `com.agentclientprotocol.sdk.quarkus`) takes the principal's name, the
+  roles as authorities, and a JWT's `iss` as the issuer; an application bean of that type replaces it, and an
+  `AcpSessionAccess` bean replaces the default session check. Without Quarkus security nothing is added.
+- **`session/list` lists only the sessions the caller may use.** The agent filters a `session/list` answer through the
+  `AcpSessionAccess` check (asked with method `session/list`), so the default lists a user's own sessions and those
+  without a recorded owner; the next cursor is kept, so a page may hold fewer sessions than the handler returned.
+- **Micronaut: micronaut-security's user reaches the agent.** With `micronaut-security` on the classpath, acp-micronaut's
+  `AcpSecurityBeans` capture the user of the sending request for the in-process client (`SecurityService` on the
+  sending thread, the request in the Reactor context for a reactive call), map each HTTP request's `Authentication`
+  on Micronaut's server to the identity of its message (subject the name, authorities the roles, issuer the `iss`
+  attribute), and run each handler with the message's user in Micronaut's `PropagatedContext`
+  (`MicronautSecurityIdentityScope`): a context of its own, holding only that user, never the thread's (which in process
+  may be another user's request), restored exactly after. `AcpSecurityService` replaces micronaut-security's
+  `DefaultSecurityService`, which reads only the current HTTP request and so finds no one in a handler: inside a
+  handler it answers with the message's user, elsewhere as before, so agent code calls `SecurityService.username()`,
+  `getAuthentication()` and `hasRole(..)` as Micronaut code always does. A handler method takes an `Authentication`
+  parameter. Declare an `AcpAuthenticationMapper` bean to map differently; an `AcpSessionAccess` bean replaces the
+  default session check; `AcpIdentityScope`, `AcpIdentityCapture` and `AcpIdentityMapper` beans of the application's
+  win over the module's. `@Secured` guards routes, not agent methods: protect `/acp`, and the application's own
+  controllers, with it, and check roles inside a handler with `SecurityService`. Without `micronaut-security` nothing
+  changes. `AcpAgentRuntime` applies `AcpIdentityScope`, `AcpSessionAccess` and `AcpIdentityMapper` beans whatever
+  provides them.
+- **The agentic CLI hop.** `AcpForwarder.forward(..)` sends the downstream prompt as the upstream turn's user (an
+  in-process downstream agent sees the identity; any downstream gets the derived caller), and the person who answers
+  a forwarded permission request upstream is the answerer downstream too. `AcpForwarder.create(Consumer, Audit)` takes
+  an audit hook that hears of each forwarded prompt and permission answer (`AcpForwarder.Event`: kind, the upstream
+  and downstream session IDs, the identity and the caller). Choosing the CLI process, credentials and workspace per user
+  stays the application's: use `context.getIdentity()` to pick the downstream client.
+- **`AcpHttpEndpoint.create(jsonMapper, agentFactory, options, identities)`** maps each request's principal to its
+  identity; without it, `AcpIdentity.of(principal)`. **`RemoteAcpConnection.acceptInbound(message, identity)`** hands
+  a message to the agent with the identity of the request that delivered it.
+- **A separate timeout for the requests that wait for the user.** `userResponseTimeout` bounds how long the
+  agent waits for an answer to `session/request_permission` and `elicitation/create`, so a person can take
+  minutes while a file read, a terminal call or an extension request still fails at `requestTimeout`. Set it
+  on `AcpAgent.AsyncAgentBuilder`, `AcpAgent.SyncAgentBuilder`, `AcpAgentSupport.Builder` and
+  `AcpAgentSettings.Builder`, or with `spring.acp.agent.user-response-timeout`,
+  `acp.agent.user-response-timeout` (Micronaut) or `quarkus.acp.agent.user-response-timeout`. Unset, these
+  requests wait for `requestTimeout`, as before; `0` waits without a limit. Once set on the synchronous
+  builder, `AcpSyncAgent.requestPermission` and `createElicitation` are no longer also cut off by that
+  agent's 5 minute block timeout. `AcpAgentSession.sendRequest` gains an overload with a timeout of its own,
+  as `AcpClientSession` has. This limit is Java SDK policy; ACP defines none.
+- **An agent that is the client of another agent forwards its turns: `AcpForwarder`, in acp-core
+  (`com.agentclientprotocol.sdk.forward`).** Build the downstream client with `forwarder.sessionUpdateHandler()` and
+  `forwarder.requestPermissionHandler()` (or the `sync…` variants), and prompt it from the upstream prompt handler with
+  `forwarder.forward(context, downstream, request)`, for a `PromptContext` and `AcpAsyncClient` or a
+  `SyncPromptContext` and `AcpSyncClient`, from a builder agent or an `@AcpAgent` alike. For that call, the downstream
+  session's updates go to the upstream client through the upstream turn, in order, and its permission requests through
+  the upstream context with the upstream session ID and the upstream turn's caller (a caller the downstream agent named
+  is replaced); the answer, with the answerer's caller, goes back down unchanged. The downstream prompt carries the
+  upstream turn's caller unless it names one, and cancelling the upstream turn sends the downstream agent
+  `session/cancel`. Bindings are keyed by downstream session ID, so one forwarder serves concurrent sessions; a second
+  `forward` for a session whose turn is still being forwarded fails with `IllegalStateException`. Between turns,
+  updates are dropped at DEBUG, or handed to the callback of `AcpForwarder.create(Consumer)`, and a permission request
+  is answered `cancelled`, logged at WARN.
+- **`PromptContext.getCaller()` and `SyncPromptContext.getCaller()`**: the turn's caller from the prompt request's
+  `_meta`, or null. Both are new abstract methods, so a hand-written test double of either interface must add one.
+  `getIdentity()` is a new default method returning null.
+- **A new optional module, `acp-turn-queue`: prompts to a busy session wait their turn.** `AcpTurnQueue`
+  (`com.agentclientprotocol.sdk.client.queue`) queues prompt turns per session over an `AcpSyncClient` or
+  `AcpAsyncClient`, for applications where several people share one session. `submit(PromptRequest)` returns a
+  `QueuedTurn` whose `response()` is a `CompletableFuture<PromptResponse>`. A session's turns are sent one at a time,
+  in submission order, each once the agent has answered the one before; sessions do not wait for each other, and the
+  queue starts no thread. Each turn is sent as the request that was submitted, so its `_meta` and `AcpCaller` reach
+  the agent unchanged. A prompt that should reflect what happened while it waited is submitted as a supplier,
+  `submit(sessionId, caller, () -> request)`, which the queue calls once when the turn starts, outside its lock; a
+  supplier that throws, returns null or builds a request for another session fails its turn, and the next one starts.
+  `QueuedTurn.request()` is an `Optional`, empty until such a turn starts; `caller()` is the caller given to `submit`,
+  for display, while the agent sees the caller the built request carries. Each turn is sent as the user who submitted
+  it, found at `submit` on the submitting thread as the client would find it (`currentIdentity()`), however long it
+  waited and whichever thread sends it; a turn submitted for no one is sent for no one, never as the user of the
+  thread that delivered the previous answer. When a turn ends, its `response()` completes first, then
+  `TurnListener.turnFinished(turn, response, error)` is called with the answer or the error, and only then does the
+  session's next turn start, even one submitted from those callbacks. At most `maxWaitingTurns` (default 32) wait
+  per session; one more is refused with `TurnQueueFullException` before anything is sent. `QueuedTurn.cancel()` removes a waiting turn without sending
+  anything and stops the running one with `session/cancel`; `cancelAll(sessionId)` and `close()` do the same for a
+  session and for the whole queue. `waitingTurns`, `turns` and a `TurnListener` (turn started, turn finished) are
+  there for chat UIs. The module depends on acp-core only and is not part of the ACP specification; the core's
+  single-turn rule is unchanged. The framework integrations do not create a queue; the module README shows the bean
+  an application declares in Spring Boot, Micronaut and Quarkus.
+
+### Changed
+
+- **Breaking against earlier 0.83.0 snapshots, acp-turn-queue and identity:** `TurnListener.turnFinished(QueuedTurn)`
+  is now `turnFinished(QueuedTurn, PromptResponse, Throwable)`, called after the turn's `response()` has completed
+  (before, it was called first, and the next turn started before the response completed); a listener overriding the
+  one-argument method must move to the new one. A queued turn is sent as the user who submitted it, where before it
+  was sent as whoever the client's capture found on the thread that delivered the previous answer (often no one,
+  which `AcpSessionAccess.ownerOnly()` refused with `-32002`, or another user). `AcpIdentityContext.put(context,
+  null)` and `callAs(null, ..)` now mean "for no one" and stop the client asking its capture; before, `put` removed
+  the identity and `callAs(null, ..)` let the capture fill it in.
+- **Breaking: an HTTP connection is bound to the user who opened it.** The Streamable HTTP endpoint binds a connection
+  to the identity of its `initialize` POST, and a WebSocket connection to that of its handshake. A later POST, GET or
+  DELETE on the connection whose identity differs (by issuer and subject; an unauthenticated request and an
+  authenticated one differ too) is refused with 403 before anything is done for it. Before, any request that named the
+  connection id was served. Each POST's message is handled with that POST's own identity.
+- **Breaking: a session-scoped request for another user's session is refused.** Where messages carry identities (in
+  process with a capture, or over HTTP with the host's security), the default `AcpSessionAccess.ownerOnly()` answers
+  `-32002` to a request on a session another user created, and drops such a `session/cancel`. An application whose
+  users share sessions sets `sessionAccess(AcpSessionAccess.anyone())` (or `sessionOwners(new AcpSessionOwners(AcpSessionAccess.anyone()))` on `AcpAgentSupport.Builder`), or a membership check. `AcpErrorCodes` documents
+  that the SDK now sends `-32002` itself for this.
+- **Spring Boot: with Spring Security, a handler holds none of another request's propagated state.** With Micrometer
+  context propagation on the classpath, a handler executor that propagates the submitting thread's context (Spring's
+  `ContextPropagatingTaskDecorator`; declared as a `TaskDecorator` bean, Spring Boot applies it to the
+  `applicationTaskExecutor`, the default handler executor with virtual threads) ran each handler with the state of the thread that handed it the message, which in
+  process need not be the request of the message's user: under concurrent load, carol's turn ran with bob's MDC and
+  locale. `SpringSecurityIdentityScope` now clears every `ThreadLocalAccessor` registered with the `ContextRegistry`
+  for the handler, besides putting in the message's user, and restores them, and the thread's own security context,
+  when it returns. Without context propagation nothing changes.
+- **Quarkus: with Quarkus security, a handler runs in a request context of its own.** Before, a handler on the
+  `ManagedExecutor` ran in the CDI request context propagated from the thread that submitted it, which in process need
+  not be the request of the message's user. Now each handler gets a new request context holding its message's
+  `SecurityIdentity`, and the propagated one is left as it was; `@RequestScoped` beans in a handler are the handler's
+  own, also on the virtual-thread executor. Without Quarkus security nothing changes.
+- **In process, messages are handed over on a thread of the SDK's own.** `InMemoryTransportPair` delivered a message
+  to the receiving side on the thread that sent it, so an executor that copies the submitting thread's context
+  (Spring's `ContextPropagatingTaskDecorator`, a Quarkus `ManagedExecutor`, a Reactor `Schedulers.onScheduleHook`
+  that copies MDC) could run a handler with the MDC, locale or request context of another user's request; without a
+  security adapter nothing cleared it. Each direction of a pair now has a daemon delivery thread,
+  `acp-in-memory-agent-inbound-<n>` and `acp-in-memory-client-inbound-<n>`, that delivers one message at a time, in
+  the order sent. It inherits no `InheritableThreadLocal` from the thread that happens to start it, so neither it nor
+  the handler threads created from it (on JDK 21 the default handler executors create one per call) carry a request's
+  inheritable state, such as Spring's inheritable `RequestContextHolder` or `LocaleContextHolder`; before, a handler
+  thread inherited the sending thread's. It starts when the receiving side starts, ends after ten idle seconds, and
+  ends with the connection. A send still returns without waiting for the receiver; it now also returns before the
+  message is delivered. The security adapters still clear propagated state for each handler. On JDK 21 and later the delivery threads are virtual threads (still inheriting no thread-locals);
+  on 17 they are daemon platform threads. The delivery threads run with the context class loader of the thread that made the pair (the
+  application's), so a handler, and a framework's propagation of the class loader to its handler threads, find the
+  application's classes and services as before; on Quarkus, a handler that started an ACP client failed with "No
+  AcpJsonMapperSupplier found" (in test mode "not a subtype") on an earlier 0.83.0 snapshot.
+- **Quarkus: a handler never joins its caller's JTA transaction.** The default handler executor
+  (`quarkus.acp.handler-executor=managed`) propagated every MicroProfile context of the thread that handed it the
+  message, the transaction among them. In process, a prompt sent from a `@Transactional` method ran its handler in
+  that method's transaction, and when the method did not wait for the turn its commit failed (`ARJUNA016053`). The
+  in-memory transport no longer hands messages over on the sender's thread (above), and the executor is now a
+  `ManagedExecutor` on the same worker pool that propagates every context but clears the transaction, whichever
+  thread submits to it. A handler that needs a transaction starts its own (`@Transactional`).
+- **Breaking: `ExtensionParamsResolver.isConnectionType(Class)` is removed.** The params of an extension method are the
+  parameter no other resolver supplies: `ExtensionParamsResolver` asks the custom resolvers and
+  `ExtensionParamsResolver.surroundings()` instead of a fixed list of types, so a framework's resolver for its own
+  type works on extension methods. An extension method with more than one params parameter is now refused when the
+  agent is built (`IllegalStateException`), not when the bean is added (`IllegalArgumentException`).
+- **A client with an identity adds the derived caller to its session requests and answers** (see Added); a client
+  without one sends as before.
+- **Breaking: Micronaut serves ACP over HTTP on its own HTTP server, behind its filters.** With
+  `acp.agent.transport.type=http` (or `websocket`), acp-micronaut mounts the endpoint as a route of the
+  application's Micronaut server at `acp.agent.transport.http.path` (`/acp`), on `micronaut.server.port`:
+  Streamable HTTP and WebSocket upgrades on one path. `micronaut-security`, CORS, TLS and metrics apply to it
+  as to any route; an anonymous request or handshake to a protected `/acp` is answered 401 before the endpoint
+  sees it, and handler methods receive the authenticated user as their `java.security.Principal`. Before, the
+  SDK's own Jetty listener served it on a separate port without authentication, the 0.82.0 known issue. The
+  application adds `io.micronaut:micronaut-http-server-netty`, `io.micronaut:micronaut-websocket` and JSON
+  support (`micronaut-serde-jackson`) in place of `acp-streamable-http-jetty`, which acp-micronaut no longer
+  declares; without them the startup fails naming the modules. Removed without replacement: the
+  `acp.agent.transport.http.listener.host`, `.port` and `.max-concurrent-streams-per-connection` properties
+  (`AcpAgentConfiguration.Transport.Http.getListener()`/`setListener()` and the `Listener` class), and
+  `AcpAgentRuntime.port()`; read the port from Micronaut's `EmbeddedServer.getPort()`. Micronaut's own limits
+  apply first: `micronaut.server.max-request-size` (10MB by default) bounds a POST body, a WebSocket message
+  above 16MB is closed with 1009, and Micronaut's idle timeouts (5 minutes) close an idle WebSocket. On
+  shutdown, open SSE streams still end with the endpoint's closing comment; Micronaut closes its WebSocket
+  connections itself when its server stops, before any application hook, so a WebSocket client sees the
+  connection drop (1006) rather than 1001. The in-process and stdio transports are unchanged, except that
+  the runtime now registers its SIGTERM hook (close the agent, then the context) also when an embedded server
+  bean exists; Micronaut's own hook covers only a server `Micronaut.run` started, and the context closes once
+  when both run. A stdio agent that also has the server on its classpath should start its context without
+  `Micronaut.run`, as `acp-micronaut-sample` now does: a started server holds the process for Netty's
+  two-second shutdown quiet period after the input ends.
+- **Breaking: `AcpAgentSettings` has a new component, `userResponseTimeout`, after `requestTimeout`.** Code
+  that calls the record's constructor directly adds the argument (`null` keeps the SDK default); code that
+  uses `AcpAgentSettings.builder()` is unaffected.
+- **A notification without a handler is logged at WARN once per method, then at DEBUG.** Before, each one was
+  logged at WARN; the Claude agent adapter sends the unstable `auth/status_update` several times per session,
+  flooding client logs. The first notification of a method on a connection is still a WARN, as it usually
+  means a handler was not registered; repeats on that connection are DEBUG. Each connection remembers at most
+  64 methods: the one past that is logged at WARN once more, saying so, and any later one at DEBUG only.
+  Extension (`_`-prefixed) notifications stay at DEBUG.
+
+### Fixed
+
+- **A `CancellationSignal` cancelled the moment the prompt's answer arrives sends nothing.** `prompt(request, stop)`
+  stopped watching the signal only after it had passed the answer on, so a caller that cancelled the signal on the
+  answer (or another thread doing so at that moment) could still send a `session/cancel` for a finished turn. The
+  client now stops watching the signal before it passes the answer on.
+- **`AcpJsonMapper.createDefault()` finds the JSON module from any thread.** When the thread's context class loader
+  finds no usable `AcpJsonMapperSupplier` (it cannot see the JSON modules, or sees another copy of the SDK's classes),
+  the SDK's own class loader is searched.
+- **A Micronaut application started with `Micronaut.run` no longer hangs on SIGTERM.** acp-micronaut's shutdown
+  hook closed the application context while Micronaut's own hook stopped the HTTP server, and each holds the lock
+  the other needs next (Micronaut's server stop holds the server and then stops the context; the context's close
+  holds the context and then stops the server), so the JVM deadlocked after the server had stopped. It showed
+  when the agent closed quickly, with nothing in flight. The runtime's hook now stops a started server before it
+  closes the context, as Micronaut's hook does, so one hook waits for the other. The agent still closes
+  gracefully, an `AutoCloseable` agent bean is still closed, and a stdio or in-process application, which has no
+  hook of Micronaut's, still has its context closed on SIGTERM.
+- **acp-micronaut: an SSE stream ends with its closing comment also with Micronaut's graceful shutdown off.** The
+  runtime drained the endpoint in its `@PreDestroy`, whose place in the context's destroy order varies between
+  runs; when Netty's event loops were destroyed first, they closed every connection and the client saw the
+  stream cut (`IOException: closed`) instead of the closing comment. The runtime now drains as the context's stop
+  begins (`ShutdownEvent`), before any bean is destroyed, and waits until Micronaut has written each stream's end
+  (`HttpRequestTerminatedEvent`), at most two seconds beyond the endpoint's own close.
+- The `acp-agent-support` README gave the default request timeout as 30 seconds; it is 60.
+
+## [0.82.0] - 2026-11-28
+
+An `@AcpAgent` runs in the application's own JVM with configuration only, in Spring Boot, Micronaut and
+Quarkus. Breaking changes in this release are marked **Breaking**; pre-1.0, they come without compatibility
+shims.
+
+### Known issues
+
+- **Spring WebFlux on Jetty:** Jetty's connection idle timeout still closes an ACP WebSocket after 30 seconds
+  without traffic. Set `server.jetty.connection-idle-timeout` (for example `30m`), or use Reactor Netty, the
+  default for WebFlux.
+- **Micronaut** still serves ACP over HTTP on the SDK's listener, on its own port, so Micronaut's own security
+  does not apply to it. The in-process mode is unaffected. A Netty host is planned for a later release.
+- The outbound queues of the stdio transports and the WebSocket client are still unbounded. Bounded outbound
+  queues are planned for a later release.
 
 ### Added
 

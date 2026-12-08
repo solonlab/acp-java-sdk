@@ -58,7 +58,7 @@ The interop and conformance suite is described in [`integration-testing/README.m
 <dependency>
     <groupId>com.agentclientprotocol</groupId>
     <artifactId>acp-core</artifactId>
-    <version>0.81.0</version>
+    <version>0.83.0</version>
 </dependency>
 ```
 
@@ -70,13 +70,13 @@ JSON module next to it; `acp-agent-support`, `acp-test` and
 <dependency>
     <groupId>com.agentclientprotocol</groupId>
     <artifactId>acp-json-jackson2</artifactId>
-    <version>0.81.0</version>
+    <version>0.83.0</version>
 </dependency>
 <!-- or Jackson 3 (tools.jackson.databind), for example alongside Spring Boot 4 -->
 <dependency>
     <groupId>com.agentclientprotocol</groupId>
     <artifactId>acp-json-jackson3</artifactId>
-    <version>0.81.0</version>
+    <version>0.83.0</version>
 </dependency>
 ```
 
@@ -100,7 +100,7 @@ For annotation-based agent development:
 <dependency>
     <groupId>com.agentclientprotocol</groupId>
     <artifactId>acp-agent-support</artifactId>
-    <version>0.81.0</version>
+    <version>0.83.0</version>
 </dependency>
 ```
 
@@ -109,11 +109,11 @@ For Streamable HTTP server support (agents accepting remote HTTP/SSE connections
 <dependency>
     <groupId>com.agentclientprotocol</groupId>
     <artifactId>acp-streamable-http-jetty</artifactId>
-    <version>0.81.0</version>
+    <version>0.83.0</version>
 </dependency>
 ```
 
-For snapshot builds (unreleased features), add the snapshot repository and use `0.82.0-SNAPSHOT`:
+For snapshot builds (unreleased features), add the snapshot repository and use `0.84.0-SNAPSHOT`:
 ```xml
 <repositories>
     <repository>
@@ -458,6 +458,7 @@ that authenticates in front. Browser requests whose `Origin` is not a loopback o
 |---------|-------------|
 | `com.agentclientprotocol.sdk.spec` | Protocol types (`AcpSchema.*`), the JSON-RPC sessions and the transport contracts (`AcpClientTransport`, `AcpAgentTransport`) |
 | `com.agentclientprotocol.sdk.client` | Client SDK (`AcpClient`, `AcpAsyncClient`, `AcpSyncClient`) |
+| `com.agentclientprotocol.sdk.client.queue` | The turn queue from acp-turn-queue (`AcpTurnQueue`, `QueuedTurn`, `TurnListener`): prompts to a busy session wait their turn instead of being refused |
 | `com.agentclientprotocol.sdk.client.transport` | Client transports (`StdioAcpClientTransport`, `WebSocketAcpClientTransport`, `StreamableHttpAcpClientTransport`) |
 | `com.agentclientprotocol.sdk.agent` | Agent SDK (`AcpAgent`, `AcpAsyncAgent`, `AcpSyncAgent`, `AcpAgentFactory`) |
 | `com.agentclientprotocol.sdk.agent.transport` | Agent transports (`StdioAcpAgentTransport`; the in-process `InMemoryTransportPair`, which also hands out its client side; `StreamableHttpAcpServlet` from acp-http-servlet; `StreamableHttpAcpAgentTransport` from acp-streamable-http-jetty; `StreamableHttpAcpAgentTransportOptions` from acp-http-core) |
@@ -484,9 +485,10 @@ that authenticates in front. Browser requests whose `Origin` is not a loopback o
 | `acp-streamable-http-jetty` | The SDK's own listener, `StreamableHttpAcpAgentTransport`: embedded Jetty 12.1 running the servlet, for agents served from a plain Java program |
 | [`acp-annotations`](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-annotations) | `@AcpAgent`, `@Prompt`, and other annotations |
 | [`acp-agent-support`](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-agent-support) | Annotation-based agent runtime |
+| `acp-turn-queue` | Queues prompt turns per session over one client, so several people can prompt one session, each turn with its own caller; not part of the ACP specification ([README](acp-turn-queue/README.md)) |
 | [`acp-test`](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-test) | In-memory transport and mock utilities for testing |
 | `acp-spring-boot-starter` | Spring Boot 4.1 starter: serves an `@AcpAgent` bean over stdio, Streamable HTTP or WebSocket, and builds a client from `spring.acp.client.*`; the autoconfiguration is `acp-spring-boot-autoconfigure` ([README](acp-spring-boot-autoconfigure/README.md)) |
-| `acp-micronaut` | Micronaut 4 integration: serves an `@AcpAgent` bean over stdio, Streamable HTTP or WebSocket, and builds a client from `acp.client.*` ([README](acp-micronaut/README.md)) |
+| `acp-micronaut` | Micronaut 4 integration: serves an `@AcpAgent` bean over stdio, or Streamable HTTP and WebSocket on Micronaut's own HTTP server, and builds a client from `acp.client.*` ([README](acp-micronaut/README.md)) |
 | `acp-micronaut-processor` | Micronaut annotation processing: makes an `@AcpAgent` class a singleton bean; add it to the annotation processor path ([README](acp-micronaut/README.md)) |
 | `acp-quarkus` | Quarkus extension: an `@AcpAgent` bean over stdio, or Streamable HTTP and WebSocket on the Quarkus HTTP server; client beans from `quarkus.acp.*` ([README](acp-quarkus/README.md)) |
 
@@ -496,8 +498,8 @@ that authenticates in front. Browser requests whose `Origin` is not a loopback o
 |-----------|--------|-------|--------|
 | Stdio | `StdioAcpClientTransport` | `StdioAcpAgentTransport` | acp-core |
 | In-process (client and agent in one JVM) | `InMemoryTransportPair.clientTransport()` | `InMemoryTransportPair.agentTransport()` | acp-core; in Spring Boot, Micronaut and Quarkus, `transport.type=in-process` on the agent wires both and gives the application its client |
-| WebSocket | `WebSocketAcpClientTransport` | `StreamableHttpAcpAgentTransport` (upgrade on the same path) | acp-core / acp-streamable-http-jetty |
-| Streamable HTTP | `StreamableHttpAcpClientTransport` | `StreamableHttpAcpAgentTransport` | acp-core / acp-streamable-http-jetty |
+| WebSocket | `WebSocketAcpClientTransport` | `StreamableHttpAcpAgentTransport` (upgrade on the same path), or the framework's own server | acp-core / acp-streamable-http-jetty; on the application's server: acp-http-servlet, acp-http-webflux, acp-quarkus, acp-micronaut |
+| Streamable HTTP | `StreamableHttpAcpClientTransport` | `StreamableHttpAcpAgentTransport`, or the framework's own server | acp-core / acp-streamable-http-jetty; on the application's server: acp-http-servlet, acp-http-webflux, acp-quarkus, acp-micronaut |
 | Streamable HTTP and WebSocket in your own Servlet 6 container | `StreamableHttpAcpClientTransport`, `WebSocketAcpClientTransport` | `StreamableHttpAcpServlet` (WebSocket where the container has Jakarta WebSocket 2.1) | acp-core / acp-http-servlet |
 | Streamable HTTP and WebSocket in a Spring WebFlux application | `StreamableHttpAcpClientTransport`, `WebSocketAcpClientTransport` | `AcpWebFluxHost` (a `RouterFunction`) | acp-core / acp-http-webflux |
 
@@ -616,11 +618,34 @@ If you need a stable target, pin to an exact version.
 
 ## Releases
 
-A release candidate must have a green [framework smoke matrix](integration-testing/README.md#framework-smoke-matrix)
-(`framework-smoke.yml`: Spring Boot, Micronaut and Quarkus against the TypeScript SDK) on the
-commit being released before `release.yml` is dispatched.
+A release candidate must have a green CI Build (`ci.yml`: JDK 17 and JDK 21 with Error Prone and NullAway, and
+Lincheck at scale) and a green [framework smoke matrix](integration-testing/README.md#framework-smoke-matrix)
+(`framework-smoke.yml`: Spring Boot, Micronaut and Quarkus against the TypeScript SDK) on the commit being released
+before `release.yml` is dispatched. `release.yml` then builds and publishes that commit without running the tests
+again; its `run_tests` input runs them first when a release needs it.
 
-### 0.81.0 (Current — [Maven Central](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-core))
+### 0.83.0 (Current — [Maven Central](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-core))
+
+The signed-in user reaches agent handlers, per message, as the framework's own type: Spring Security's
+`Authentication`, Quarkus' `SecurityIdentity` and micronaut-security's `Authentication`, in process and over HTTP,
+or `AcpIdentity` in framework-free code. Sessions belong to their creator. `AcpCaller` names who sent each request in
+`_meta`, and a turn passes it on to its permission requests. In process, messages are handed over on the SDK's own
+delivery threads, so no request's thread state reaches another's handler. New: `acp-turn-queue` (prompts to a busy
+session wait their turn), `AcpForwarder` (an agent that forwards its turns to another agent, such as an agentic CLI),
+and `userResponseTimeout` (a separate timeout for requests that wait for a person). Micronaut serves ACP over HTTP on
+its own server. Some 0.82.0 behaviour changes on purpose: [CHANGELOG.md](CHANGELOG.md) marks each **Breaking** change.
+
+### 0.82.0 ([Maven Central](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-core))
+
+An `@AcpAgent` runs in the application's own JVM with one property, `transport.type=in-process`, in Spring
+Boot, Micronaut and Quarkus: the integration serves the agent in process and gives the application an
+initialized `AcpSyncClient`, with handler beans for session updates (`AcpSessionUpdateHandler`) and permission
+requests (`AcpPermissionHandler`). `@AcpAgent` alone makes a class a bean in all three; Micronaut needs the new
+`acp-micronaut-processor` on its annotation processor path. acp-core adds the supported in-process transport,
+`InMemoryTransportPair`; the acp-test copy is removed. Some 0.81.0 behaviour changes on purpose:
+[CHANGELOG.md](CHANGELOG.md) marks each **Breaking** change.
+
+### 0.81.0 ([Maven Central](https://central.sonatype.com/artifact/com.agentclientprotocol/acp-core))
 
 The client refuses, before sending, what stable ACP v1 forbids it to send: an unspoken protocol version
 (new `AcpVersionException`), a `terminal` auth method, unadvertised HTTP/SSE MCP servers and prompt blocks,

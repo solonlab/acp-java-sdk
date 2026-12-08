@@ -7,13 +7,18 @@ package com.agentclientprotocol.sdk.client;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.agentclientprotocol.sdk.annotation.UnstableAcpApi;
 import com.agentclientprotocol.sdk.capabilities.NegotiatedCapabilities;
 import com.agentclientprotocol.sdk.error.AcpVersionException;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
+import com.agentclientprotocol.sdk.identity.AcpIdentityCapture;
+import com.agentclientprotocol.sdk.identity.AcpIdentityContext;
 import com.agentclientprotocol.sdk.spec.AcpClientTransport;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import com.agentclientprotocol.sdk.spec.AcpClientSession;
@@ -25,6 +30,7 @@ import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Mono;
 
 /**
@@ -171,6 +177,12 @@ public class AcpAsyncClient {
 	private final @Nullable Duration promptTimeout;
 
 	/**
+	 * How long a session setup request may take: null when not set, which means the request
+	 * timeout; zero for no limit.
+	 */
+	private final @Nullable Duration sessionSetupTimeout;
+
+	/**
 	 * Creates a new AcpAsyncClient with the given session and transport. Uses default
 	 * client capabilities.
 	 * @param session the ACP session for communication
@@ -190,7 +202,7 @@ public class AcpAsyncClient {
 	 */
 	AcpAsyncClient(AcpSession session, AcpClientTransport transport,
 			AcpSchema.@Nullable ClientCapabilities clientCapabilities) {
-		this(session, transport, clientCapabilities, null, new AtomicReference<>(), null);
+		this(session, transport, clientCapabilities, null, new AtomicReference<>(), ClientTimeouts.DEFAULTS);
 	}
 
 	/**
@@ -203,12 +215,13 @@ public class AcpAsyncClient {
 	 * @param clientInfo the client info to send during initialization (may be null)
 	 * @param advertisedCapabilities set to the capabilities of each initialize request
 	 * the client sends
-	 * @param promptTimeout how long a prompt turn may take, or null for no limit
+	 * @param timeouts the prompt and session setup timeouts; the session applies the request
+	 * timeout
 	 */
 	AcpAsyncClient(AcpSession session, AcpClientTransport transport,
 			AcpSchema.@Nullable ClientCapabilities clientCapabilities, AcpSchema.@Nullable Implementation clientInfo,
 			AtomicReference<AcpSchema.@Nullable ClientCapabilities> advertisedCapabilities,
-			@Nullable Duration promptTimeout) {
+			ClientTimeouts timeouts) {
 		Assert.notNull(session, "Session must not be null");
 		Assert.notNull(transport, "Transport must not be null");
 		this.session = session;
@@ -216,7 +229,8 @@ public class AcpAsyncClient {
 		this.clientCapabilities = clientCapabilities != null ? clientCapabilities : new AcpSchema.ClientCapabilities();
 		this.clientInfo = clientInfo;
 		this.advertisedCapabilities = advertisedCapabilities;
-		this.promptTimeout = promptTimeout;
+		this.promptTimeout = timeouts.promptTimeout();
+		this.sessionSetupTimeout = timeouts.sessionSetupTimeout();
 	}
 
 	// --------------------------
@@ -372,7 +386,7 @@ public class AcpAsyncClient {
 		return afterInitialize(AcpSchema.METHOD_SESSION_NEW,
 				withMcpServers(withDirectories(AcpAsyncClient::initializedOnly, request.additionalDirectories()), request.mcpServers()),
 				() -> withAbsolutePaths(AcpSchema.METHOD_SESSION_NEW, request.cwd(), request.additionalDirectories(),
-						() -> session.sendRequest(AcpSchema.METHOD_SESSION_NEW, request, NEW_SESSION_RESPONSE_TYPE_REF)));
+						() -> sendSessionSetup(AcpSchema.METHOD_SESSION_NEW, request, NEW_SESSION_RESPONSE_TYPE_REF)));
 	}
 
 	/**
@@ -390,7 +404,7 @@ public class AcpAsyncClient {
 		return afterInitialize(AcpSchema.METHOD_SESSION_LOAD,
 				withMcpServers(withDirectories(NegotiatedCapabilities::requireLoadSession, request.additionalDirectories()), request.mcpServers()),
 				() -> withAbsolutePaths(AcpSchema.METHOD_SESSION_LOAD, request.cwd(), request.additionalDirectories(),
-						() -> session.sendRequest(AcpSchema.METHOD_SESSION_LOAD, request, LOAD_SESSION_RESPONSE_TYPE_REF)));
+						() -> sendSessionSetup(AcpSchema.METHOD_SESSION_LOAD, request, LOAD_SESSION_RESPONSE_TYPE_REF)));
 	}
 
 	/**
@@ -472,7 +486,7 @@ public class AcpAsyncClient {
 		return afterInitialize(AcpSchema.METHOD_SESSION_RESUME,
 				withMcpServers(withDirectories(NegotiatedCapabilities::requireResumeSession, request.additionalDirectories()), request.mcpServers()),
 				() -> withAbsolutePaths(AcpSchema.METHOD_SESSION_RESUME, request.cwd(), request.additionalDirectories(),
-						() -> session.sendRequest(AcpSchema.METHOD_SESSION_RESUME, request,
+						() -> sendSessionSetup(AcpSchema.METHOD_SESSION_RESUME, request,
 								RESUME_SESSION_RESPONSE_TYPE_REF)));
 	}
 
@@ -489,7 +503,7 @@ public class AcpAsyncClient {
 		return afterInitialize(AcpSchema.METHOD_SESSION_FORK,
 				withMcpServers(withDirectories(NegotiatedCapabilities::requireForkSession, request.additionalDirectories()), request.mcpServers()),
 				() -> withAbsolutePaths(AcpSchema.METHOD_SESSION_FORK, request.cwd(), request.additionalDirectories(),
-						() -> session.sendRequest(AcpSchema.METHOD_SESSION_FORK, request,
+						() -> sendSessionSetup(AcpSchema.METHOD_SESSION_FORK, request,
 								FORK_SESSION_RESPONSE_TYPE_REF)));
 	}
 
@@ -603,6 +617,37 @@ public class AcpAsyncClient {
 	}
 
 	/**
+	 * Sends a session setup request with the builder's {@code sessionSetupTimeout} when it is set,
+	 * else with the request timeout.
+	 */
+	private <T> Mono<T> sendSessionSetup(String method, Object request, TypeRef<T> responseType) {
+		Duration timeout = this.sessionSetupTimeout;
+		if (timeout != null && session instanceof AcpClientSession clientSession) {
+			return clientSession.sendRequest(method, request, responseType, timeout.isZero() ? null : timeout);
+		}
+		return session.sendRequest(method, request, responseType);
+	}
+
+	/**
+	 * Returns who a call sent now from this thread would be sent for, with no Reactor context: the
+	 * identity this thread runs for ({@link AcpIdentityContext#current()}), or else the one the
+	 * client's {@link AcpIdentityCapture} reads from this thread, as a call does when it starts
+	 * ({@link AcpIdentityContext#resolveOnThread}). Use it to remember the sender of a call that
+	 * will be sent later from another thread, and send it then as that user, for example inside
+	 * {@link AcpIdentityContext#runAs}; the turn queue (acp-turn-queue) does this for a prompt that
+	 * waits for its turn. An identity a reactive call carries in its own Reactor context is not
+	 * seen here.
+	 * @return the identity, or null when a call sent now would carry none
+	 */
+	public @Nullable AcpIdentity currentIdentity() {
+		return AcpIdentityContext.resolveOnThread(identityCapture());
+	}
+
+	private @Nullable AcpIdentityCapture identityCapture() {
+		return (session instanceof AcpClientSession clientSession) ? clientSession.identityCapture() : null;
+	}
+
+	/**
 	 * Sends a prompt as {@link #prompt(AcpSchema.PromptRequest)} does, and stops its turn when
 	 * {@code stop} is cancelled: the client then sends {@code session/cancel} for the prompt's
 	 * session ({@link #cancel}), once, and keeps waiting for the agent's answer, which ACP requires
@@ -625,16 +670,44 @@ public class AcpAsyncClient {
 	public Mono<AcpSchema.PromptResponse> prompt(AcpSchema.PromptRequest request, CancellationSignal stop) {
 		Assert.notNull(request, "Prompt request must not be null");
 		Assert.notNull(stop, "Cancellation signal must not be null");
+		// Found once, when the call starts: the session/cancel a later stop sends, from whatever
+		// thread, is the prompt's own and goes as the same user.
+		AcpIdentityCapture capture = identityCapture();
+		return Mono.deferContextual(ctx -> AcpIdentityContext.resolve(ctx, capture)
+			.map(Optional::of)
+			.defaultIfEmpty(Optional.empty()))
+			.flatMap(identity -> promptUntilStopped(request, stop)
+				.contextWrite(context -> AcpIdentityContext.put(context, identity.orElse(null))));
+	}
+
+	private Mono<AcpSchema.PromptResponse> promptUntilStopped(AcpSchema.PromptRequest request, CancellationSignal stop) {
 		return Mono.create(sink -> {
+			// Set before the answer is passed on: the caller may cancel the signal as soon as it has
+			// the answer, even before the signal is watched below, and that must send nothing.
+			AtomicBoolean answered = new AtomicBoolean();
+			Disposable.Swap cancel = Disposables.swap();
 			// The prompt is subscribed first, so its request is handed to the transport before
 			// a session/cancel the signal triggers.
-			Disposable prompt = prompt(request).contextWrite(sink.contextView())
-				.subscribe(sink::success, sink::error, () -> sink.success());
-			Disposable cancel = stop.whenCancelled()
-				.then(Mono.defer(() -> cancel(new AcpSchema.CancelNotification(request.sessionId()))))
+			Disposable prompt = prompt(request).contextWrite(sink.contextView()).subscribe(response -> {
+				answered.set(true);
+				cancel.dispose();
+				sink.success(response);
+			}, error -> {
+				answered.set(true);
+				cancel.dispose();
+				sink.error(error);
+			}, () -> {
+				answered.set(true);
+				cancel.dispose();
+				sink.success();
+			});
+			cancel.update(stop.whenCancelled()
+				.then(Mono.defer(() -> answered.get() ? Mono.<Void>empty()
+						: cancel(new AcpSchema.CancelNotification(request.sessionId()))))
+				.contextWrite(sink.contextView())
 				.subscribe(v -> {
 				}, error -> logger.debug("No session/cancel sent for session {}: {}", request.sessionId(),
-						error.getMessage()));
+						error.getMessage())));
 			sink.onDispose(() -> {
 				cancel.dispose();
 				prompt.dispose();
@@ -650,25 +723,43 @@ public class AcpAsyncClient {
 	 * reach the session update handlers as usual, and then answers the pending prompt with stop
 	 * reason {@code cancelled}. Send the next prompt on the session once that answer has arrived:
 	 * until then the agent refuses it (ACP v1, prompt turn, Cancellation).
+	 *
+	 * <p>The client also answers every {@code session/request_permission} request of the session it
+	 * is still handling with the {@code cancelled} outcome, as ACP requires, and stops its
+	 * permission handler. It does so only once the transport has taken the notification, so the
+	 * agent receives {@code session/cancel} before those answers: an agent that resumes on an
+	 * answer already knows its turn was cancelled and ends it {@code cancelled}. If the
+	 * notification cannot be sent, the requests are answered all the same, and the returned
+	 * {@code Mono} fails.
 	 * @param notification the session ID
 	 * @return a {@code Mono} that completes when the notification has been handed to the transport
+	 * and the pending permission requests have been answered
 	 * @see AcpSchema#METHOD_SESSION_CANCEL
 	 */
 	public Mono<Void> cancel(AcpSchema.CancelNotification notification) {
 		Assert.notNull(notification, "Cancel notification must not be null");
 		logger.debug("Canceling operations for session: {}", notification.sessionId());
-		return afterInitialize(AcpSchema.METHOD_SESSION_CANCEL, AcpAsyncClient::initializedOnly, () -> {
-			// ACP v1, prompt turn, Cancellation: "The Client MUST respond to all pending
-			// session/request_permission requests with the cancelled outcome."
-			if (session instanceof AcpClientSession clientSession) {
-				int answered = clientSession.cancelPermissionRequests(notification.sessionId());
-				if (answered > 0) {
-					logger.debug("Answered {} pending permission request(s) of session {} with cancelled", answered,
-							notification.sessionId());
-				}
+		return afterInitialize(AcpSchema.METHOD_SESSION_CANCEL, AcpAsyncClient::initializedOnly,
+				// The notification first: every transport writes what it was handed in order (stdio and
+				// WebSocket queue it on one outbound stream, in-memory delivers it in order, Streamable
+				// HTTP completes once the server has accepted the POST), so answers sent after this
+				// completes reach the agent after session/cancel.
+				() -> session.sendNotification(AcpSchema.METHOD_SESSION_CANCEL, notification)
+					.doOnTerminate(() -> answerPendingPermissions(notification.sessionId())));
+	}
+
+	/**
+	 * ACP v1, prompt turn, Cancellation: "The Client MUST respond to all pending
+	 * session/request_permission requests with the cancelled outcome."
+	 */
+	private void answerPendingPermissions(String sessionId) {
+		if (session instanceof AcpClientSession clientSession) {
+			int answered = clientSession.cancelPermissionRequests(sessionId);
+			if (answered > 0) {
+				logger.debug("Answered {} pending permission request(s) of session {} with cancelled", answered,
+						sessionId);
 			}
-			return session.sendNotification(AcpSchema.METHOD_SESSION_CANCEL, notification);
-		});
+		}
 	}
 
 	// --------------------------

@@ -14,6 +14,7 @@ import java.util.function.Predicate;
 
 import com.agentclientprotocol.sdk.capabilities.NegotiatedCapabilities;
 import com.agentclientprotocol.sdk.error.AcpCapabilityException;
+import com.agentclientprotocol.sdk.identity.Attributed;
 import com.agentclientprotocol.sdk.spec.AcpAgentSession;
 import com.agentclientprotocol.sdk.spec.AcpAgentTransport;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
@@ -46,6 +47,12 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 
 	private final Duration requestTimeout;
 
+	/**
+	 * How long a request that waits for the user ({@code session/request_permission},
+	 * {@code elicitation/create}) waits for its answer; null for no limit.
+	 */
+	private final @Nullable Duration userResponseTimeout;
+
 	private final PromptTimeouts promptTimeouts;
 
 	private final List<AgentHandlers.Request<?>> requestHandlers;
@@ -66,10 +73,20 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 	/** The cancellation signals of the prompts running, which their contexts read. */
 	private final PromptCancellations promptCancellations = new PromptCancellations();
 
-	DefaultAcpAsyncAgent(AcpAgentTransport transport, Duration requestTimeout, PromptTimeouts promptTimeouts,
+	/** The framework scope, the session check and the owners record. */
+	private final IdentitySettings identity;
+
+	DefaultAcpAsyncAgent(AcpAgentTransport transport, RequestTimeouts requestTimeouts, PromptTimeouts promptTimeouts,
 			AgentHandlers handlers) {
+		this(transport, requestTimeouts, promptTimeouts, handlers, IdentitySettings.DEFAULTS);
+	}
+
+	DefaultAcpAsyncAgent(AcpAgentTransport transport, RequestTimeouts requestTimeouts, PromptTimeouts promptTimeouts,
+			AgentHandlers handlers, IdentitySettings identity) {
+		this.identity = identity;
 		this.transport = transport;
-		this.requestTimeout = requestTimeout;
+		this.requestTimeout = requestTimeouts.requestTimeout();
+		this.userResponseTimeout = requestTimeouts.userWait();
 		this.promptTimeouts = promptTimeouts;
 		this.requestHandlers = handlers.requests();
 		this.notificationHandlers = handlers.notifications();
@@ -89,7 +106,8 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 			}
 			notifications.put(AcpSchema.METHOD_SESSION_CANCEL,
 					signalCancel(notifications.get(AcpSchema.METHOD_SESSION_CANCEL)));
-			this.session = new AcpAgentSession(requestTimeout, transport, requests, notifications, promptTimeouts);
+			this.session = new AcpAgentSession(requestTimeout, transport, requests, notifications, promptTimeouts,
+					identity.owners());
 			logger.info("ACP async agent started");
 		});
 	}
@@ -102,8 +120,7 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 			if (request instanceof AcpSchema.PromptRequest prompt) {
 				return handlePrompt(registration, request, prompt.sessionId());
 			}
-			return registration.handler()
-				.handle(request, this)
+			return identity.scoped(registration.handler().handle(request, this))
 				.cast(Object.class)
 				.map(this::withoutBooleanOptionsUnlessAdvertised);
 		};
@@ -188,7 +205,7 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 		PromptCancellations.Signal signal = promptCancellations.start(sessionId);
 		Mono<?> handled;
 		try {
-			handled = registration.handler().handle(request, this);
+			handled = identity.scoped(registration.handler().handle(request, this));
 		}
 		catch (RuntimeException | Error ex) {
 			promptCancellations.end(sessionId, signal);
@@ -232,8 +249,8 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 	}
 
 	private <T> AcpAgentSession.NotificationHandler sessionHandler(AgentHandlers.Notification<T> registration) {
-		return params -> registration.handler()
-			.handle(transport.unmarshalParams(params, registration.notificationType()), this);
+		return params -> identity.scoped(registration.handler()
+			.handle(transport.unmarshalParams(params, registration.notificationType()), this));
 	}
 
 	/**
@@ -268,7 +285,15 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 	public Mono<AcpSchema.RequestPermissionResponse> requestPermission(AcpSchema.RequestPermissionRequest request) {
 		return sendRequest(AcpSchema.METHOD_SESSION_REQUEST_PERMISSION, request,
 				new TypeRef<AcpSchema.RequestPermissionResponse>() {
-				});
+				}, caps -> true, AcpSchema.METHOD_SESSION_REQUEST_PERMISSION, this.userResponseTimeout);
+	}
+
+	@Override
+	public Mono<Attributed<AcpSchema.RequestPermissionResponse>> requestPermissionAttributed(
+			AcpSchema.RequestPermissionRequest request) {
+		return sendRequestAttributed(AcpSchema.METHOD_SESSION_REQUEST_PERMISSION, request,
+				new TypeRef<AcpSchema.RequestPermissionResponse>() {
+				}, caps -> true, AcpSchema.METHOD_SESSION_REQUEST_PERMISSION);
 	}
 
 	@Override
@@ -323,18 +348,35 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 			AcpSchema.CreateElicitationRequest request) {
 		return switch (request.mode()) {
 			case AcpSchema.CreateElicitationRequest.MODE_FORM -> sendRequest(AcpSchema.METHOD_ELICITATION_CREATE,
-					request, ELICITATION_RESPONSE, NegotiatedCapabilities::supportsElicitationForm, "elicitation.form");
+					request, ELICITATION_RESPONSE, NegotiatedCapabilities::supportsElicitationForm, "elicitation.form",
+					this.userResponseTimeout);
 			case AcpSchema.CreateElicitationRequest.MODE_URL -> sendRequest(AcpSchema.METHOD_ELICITATION_CREATE,
-					request, ELICITATION_RESPONSE, NegotiatedCapabilities::supportsElicitationUrl, "elicitation.url");
+					request, ELICITATION_RESPONSE, NegotiatedCapabilities::supportsElicitationUrl, "elicitation.url",
+					this.userResponseTimeout);
 			// A mode this SDK does not know: the client can only have advertised it in a
 			// capability this SDK does not model, so only elicitation itself is checked.
 			default -> sendRequest(AcpSchema.METHOD_ELICITATION_CREATE, request, ELICITATION_RESPONSE,
-					NegotiatedCapabilities::supportsElicitation, "elicitation");
+					NegotiatedCapabilities::supportsElicitation, "elicitation", this.userResponseTimeout);
 		};
 	}
 
 	private static final TypeRef<AcpSchema.CreateElicitationResponse> ELICITATION_RESPONSE = new TypeRef<>() {
 	};
+
+	@Override
+	public Mono<Attributed<AcpSchema.CreateElicitationResponse>> createElicitationAttributed(
+			AcpSchema.CreateElicitationRequest request) {
+		return switch (request.mode()) {
+			case AcpSchema.CreateElicitationRequest.MODE_FORM -> sendRequestAttributed(
+					AcpSchema.METHOD_ELICITATION_CREATE, request, ELICITATION_RESPONSE,
+					NegotiatedCapabilities::supportsElicitationForm, "elicitation.form");
+			case AcpSchema.CreateElicitationRequest.MODE_URL -> sendRequestAttributed(
+					AcpSchema.METHOD_ELICITATION_CREATE, request, ELICITATION_RESPONSE,
+					NegotiatedCapabilities::supportsElicitationUrl, "elicitation.url");
+			default -> sendRequestAttributed(AcpSchema.METHOD_ELICITATION_CREATE, request, ELICITATION_RESPONSE,
+					NegotiatedCapabilities::supportsElicitation, "elicitation");
+		};
+	}
 
 	@Override
 	public Mono<Void> completeElicitation(AcpSchema.CompleteElicitationNotification notification) {
@@ -365,12 +407,36 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 		return sendRequest(method, request, responseType, caps -> true, method);
 	}
 
+	/** As below, waiting at most the request timeout: a request a machine answers. */
+	private <T> Mono<T> sendRequest(String method, Object request, TypeRef<T> responseType,
+			Predicate<NegotiatedCapabilities> clientSupports, String capability) {
+		return sendRequest(method, request, responseType, clientSupports, capability, this.requestTimeout);
+	}
+
 	/**
 	 * Sends a request to the client, unless the agent is not started or the client said
 	 * during initialization that it does not support the capability the request needs.
-	 * Before initialization nothing is known, and the request is sent.
+	 * Before initialization nothing is known, and the request is sent. The answer is awaited
+	 * at most {@code timeout}, or without a limit when it is null.
 	 */
 	private <T> Mono<T> sendRequest(String method, Object request, TypeRef<T> responseType,
+			Predicate<NegotiatedCapabilities> clientSupports, String capability, @Nullable Duration timeout) {
+		AcpAgentSession current = this.session;
+		if (current == null) {
+			return Mono.error(new IllegalStateException("Agent not started"));
+		}
+		NegotiatedCapabilities caps = clientCapabilities.get();
+		if (caps != null && !clientSupports.test(caps)) {
+			return Mono.error(new AcpCapabilityException(capability));
+		}
+		return current.sendRequest(method, request, responseType, timeout);
+	}
+
+	/**
+	 * Sends a request that waits for the user, with the user response timeout, and emits the answer
+	 * with who gave it.
+	 */
+	private <T> Mono<Attributed<T>> sendRequestAttributed(String method, Object request, TypeRef<T> responseType,
 			Predicate<NegotiatedCapabilities> clientSupports, String capability) {
 		AcpAgentSession current = this.session;
 		if (current == null) {
@@ -380,7 +446,7 @@ class DefaultAcpAsyncAgent implements AcpAsyncAgent {
 		if (caps != null && !clientSupports.test(caps)) {
 			return Mono.error(new AcpCapabilityException(capability));
 		}
-		return current.sendRequest(method, request, responseType);
+		return current.sendRequestAttributed(method, request, responseType, this.userResponseTimeout);
 	}
 
 	private Mono<Void> sendNotification(String method, Object notification) {

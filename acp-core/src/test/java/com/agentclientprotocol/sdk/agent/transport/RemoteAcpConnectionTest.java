@@ -20,6 +20,8 @@ import com.agentclientprotocol.sdk.agent.AcpAgent;
 import com.agentclientprotocol.sdk.agent.AcpAgentFactory;
 import com.agentclientprotocol.sdk.agent.AcpAsyncAgent;
 import com.agentclientprotocol.sdk.error.AcpConnectionException;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
+import com.agentclientprotocol.sdk.identity.AcpIdentityContext;
 import com.agentclientprotocol.sdk.json.AcpJsonMapper;
 import com.agentclientprotocol.sdk.json.TypeRef;
 import com.agentclientprotocol.sdk.spec.AcpAgentTransport;
@@ -74,6 +76,38 @@ class RemoteAcpConnectionTest {
 			.isInstanceOf(IllegalArgumentException.class)
 			.hasMessageContaining("outboundConsumer");
 		assertThat(new RemoteAcpConnection("c1", jsonMapper, outbound::add).id()).isEqualTo("c1");
+	}
+
+	@Test
+	void eachInboundMessageIsHandledWithTheIdentityItCameWith() throws Exception {
+		AcpIdentity alice = AcpIdentity.of("alice");
+		AcpIdentity bob = AcpIdentity.of("bob");
+		List<String> seen = new CopyOnWriteArrayList<>();
+		CountDownLatch handled = new CountDownLatch(3);
+		AcpAgentFactory recording = AcpAgentFactory.async(transport -> AcpAgent.async(transport)
+			.initializeHandler(request -> Mono.just(AcpSchema.InitializeResponse.ok()))
+			.newSessionHandler(request -> Mono.deferContextual(ctx -> {
+				seen.add(AcpIdentityContext.read(ctx).map(AcpIdentity::subject).orElse("none"));
+				handled.countDown();
+				return Mono.just(new AcpSchema.NewSessionResponse("s" + seen.size(), null, null));
+			}))
+			.promptHandler((request, context) -> Mono.just(AcpSchema.PromptResponse.endTurn()))
+			.build());
+		RemoteAcpConnection connection = new RemoteAcpConnection("c1", jsonMapper, outbound::add);
+		connection.start(recording).block(TIMEOUT);
+
+		connection.acceptInbound(newSession("n1"), alice);
+		connection.acceptInbound(newSession("n2"), bob);
+		connection.acceptInbound(newSession("n3"));
+
+		assertThat(handled.await(5, TimeUnit.SECONDS)).isTrue();
+		assertThat(seen).containsExactly("alice", "bob", "none");
+		connection.closeGracefully().block(TIMEOUT);
+	}
+
+	private static JSONRPCRequest newSession(String id) {
+		return new JSONRPCRequest(AcpSchema.JSONRPC_VERSION, id, AcpSchema.METHOD_SESSION_NEW,
+				Map.of("cwd", "/work", "mcpServers", List.of()));
 	}
 
 	@Test

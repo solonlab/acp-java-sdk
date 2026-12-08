@@ -145,6 +145,74 @@ final class TestAgents {
 
 	}
 
+	static final String EVENT_LOOPS_FIRST = "test.event-loops-first";
+
+	/**
+	 * Shuts Micronaut's default Netty event loops down just before the context destroys the agent
+	 * runtime, as the context does itself when its destroy order puts the event loop registry
+	 * first (an order that varies between runs), then waits until the open SSE stream the test
+	 * reads ({@link #STREAM_ENDED}) has ended, at most two seconds.
+	 */
+	@Singleton
+	@Requires(classes = io.netty.channel.EventLoopGroup.class)
+	@Requires(property = EVENT_LOOPS_FIRST, value = "true")
+	static class EventLoopsFirst implements io.micronaut.context.event.BeanPreDestroyEventListener<AcpAgentRuntime> {
+
+		static volatile java.util.concurrent.CompletableFuture<?> STREAM_ENDED = new java.util.concurrent.CompletableFuture<>();
+
+		private final io.netty.channel.EventLoopGroup eventLoops;
+
+		EventLoopsFirst(io.netty.channel.EventLoopGroup eventLoops) {
+			this.eventLoops = eventLoops;
+		}
+
+		@Override
+		public AcpAgentRuntime onPreDestroy(io.micronaut.context.event.BeanPreDestroyEvent<AcpAgentRuntime> event) {
+			eventLoops.shutdownGracefully(2, 15, java.util.concurrent.TimeUnit.SECONDS);
+			try {
+				STREAM_ENDED.handle((ignored, error) -> null).get(2, java.util.concurrent.TimeUnit.SECONDS);
+			}
+			catch (InterruptedException ex) {
+				Thread.currentThread().interrupt();
+			}
+			catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException ex) {
+				// the stream is still open: the runtime's drain ends it
+			}
+			return event.getBean();
+		}
+
+	}
+
+	static final String GATED = "test.agent.gated";
+
+	/**
+	 * An agent whose prompt sends one chunk, then waits for the test to open its gate before it
+	 * sends the second and answers: the first chunk reaching the client before the answer shows
+	 * that the stream carries each event as it is written.
+	 */
+	@Singleton
+	@AcpAgent
+	@Requires(property = GATED, value = "true")
+	static class GatedAgent {
+
+		final java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+
+		@NewSession
+		AcpSchema.NewSessionResponse newSession(AcpSchema.NewSessionRequest request) {
+			return new AcpSchema.NewSessionResponse(UUID.randomUUID().toString(), null, null);
+		}
+
+		@Prompt
+		AcpSchema.PromptResponse prompt(AcpSchema.PromptRequest request, SyncPromptContext context)
+				throws InterruptedException {
+			context.sendMessage("before the gate");
+			gate.await(30, java.util.concurrent.TimeUnit.SECONDS);
+			context.sendMessage("after the gate");
+			return AcpSchema.PromptResponse.endTurn();
+		}
+
+	}
+
 	/** A second agent, for the "exactly one" rule. */
 	@Singleton
 	@AcpAgent

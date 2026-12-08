@@ -5,10 +5,13 @@
 package com.agentclientprotocol.sdk.agent.transport;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 import com.agentclientprotocol.sdk.error.AcpConnectionException;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
+import com.agentclientprotocol.sdk.identity.AcpIdentityContext;
 import com.agentclientprotocol.sdk.error.AcpErrorCodes;
 import com.agentclientprotocol.sdk.json.AcpJsonMapper;
 import com.agentclientprotocol.sdk.json.TypeRef;
@@ -64,10 +67,26 @@ import reactor.core.publisher.Sinks;
  * <p><b>Delivery.</b> Each side receives what the other sends, in the order it was sent. A
  * message sent before the other side has started waits until it starts, so the client and the
  * agent can be built and started in either order. Both transports accept sends from several
- * threads at once, and a send never waits for the receiver: the message is delivered to the
- * receiving session on the thread of a sender, the first of the senders that finds no
- * delivery in progress. The sessions hand handler work to their own schedulers, so a sending
- * thread is not held for a handler's duration.
+ * threads at once, and a send never waits for the receiver: it hands the message over and
+ * returns. Each direction has a delivery thread of its own, a daemon thread named
+ * {@code acp-in-memory-agent-inbound-<n>} for what the agent receives and
+ * {@code acp-in-memory-client-inbound-<n>} for what the client receives, {@code <n>} numbering
+ * the pairs. It delivers one message at a time to the receiving session, which hands handler work
+ * to its own scheduler. So a handler, and an executor that copies the submitting thread's
+ * context (MDC, locale, a request context) into it, never sees the state of a thread that sent:
+ * in an application such a thread is one user's request, and one connection serves every user.
+ * A delivery thread inherits no {@link InheritableThreadLocal} from the thread that happened to
+ * start it, so neither it nor the handler threads created from it (the default handler executor
+ * creates a thread per call) carry a request's inheritable state. A delivery thread starts when
+ * its side starts, ends when it has been idle for ten seconds (the next message starts another),
+ * and ends with the connection, after the last delivery.
+ *
+ * <p><b>Who sends.</b> Each message the client sends goes with the {@link AcpIdentity} of its
+ * call ({@link com.agentclientprotocol.sdk.identity.AcpIdentityContext}): the user the client
+ * captured from the application's security context when it sent, or the one who answered a
+ * permission request. The agent handles the message with that identity, so handlers see the user of
+ * the application request that sent it, though one connection serves every user of the
+ * application. The identity is the sender's object, as the messages are; it is never serialized.
  *
  * <p><b>One connection.</b> Each pair carries one connection: a second connect or start fails
  * with {@link IllegalStateException}, so use a new pair for every client and agent.
@@ -99,11 +118,15 @@ public final class InMemoryTransportPair {
 	/** The message of the error that fails a request to the client once the connection has ended. */
 	static final String CLIENT_GONE = "The in-memory ACP connection has ended; the client can no longer answer requests";
 
+	/** Numbers the pairs, so that thread dumps tell their delivery threads apart. */
+	private static final AtomicLong PAIRS = new AtomicLong();
+
 	private final AcpJsonMapper jsonMapper;
 
-	private final InMemoryChannel<JSONRPCMessage> clientToAgent = new InMemoryChannel<>();
+	/** What the client sends, each message with the identity it was sent with. */
+	private final InMemoryChannel<Inbound> clientToAgent;
 
-	private final InMemoryChannel<JSONRPCMessage> agentToClient = new InMemoryChannel<>();
+	private final InMemoryChannel<JSONRPCMessage> agentToClient;
 
 	private final Sinks.One<Void> ended = Sinks.one();
 
@@ -116,6 +139,9 @@ public final class InMemoryTransportPair {
 	private InMemoryTransportPair(AcpJsonMapper jsonMapper) {
 		Assert.notNull(jsonMapper, "The jsonMapper can not be null");
 		this.jsonMapper = jsonMapper;
+		long pair = PAIRS.incrementAndGet();
+		this.clientToAgent = new InMemoryChannel<>("acp-in-memory-agent-inbound-" + pair);
+		this.agentToClient = new InMemoryChannel<>("acp-in-memory-client-inbound-" + pair);
 	}
 
 	/**
@@ -180,9 +206,16 @@ public final class InMemoryTransportPair {
 		this.ended.tryEmitEmpty();
 	}
 
-	private static Mono<Void> send(InMemoryChannel<JSONRPCMessage> channel, JSONRPCMessage message) {
+	private static <T> Mono<Void> send(InMemoryChannel<T> channel, T message) {
 		return Mono.defer(() -> channel.send(message) ? Mono.empty()
 				: Mono.error(new AcpConnectionException(CONNECTION_ENDED)));
+	}
+
+	/**
+	 * A message from the client and the identity it was sent with: the private envelope the
+	 * identity travels in, beside the message, never inside it.
+	 */
+	private record Inbound(JSONRPCMessage message, @Nullable AcpIdentity identity) {
 	}
 
 	private static void logError(Throwable error) {
@@ -207,7 +240,7 @@ public final class InMemoryTransportPair {
 				if (!this.connected.compareAndSet(false, true)) {
 					return Mono.error(new IllegalStateException("Already connected"));
 				}
-				agentToClient.asFlux()
+				agentToClient.subscribe(messages -> messages
 					.flatMap(message -> Mono.just(message)
 						.transform(handler)
 						// One message's failure must not end the subscription for the rest.
@@ -216,7 +249,7 @@ public final class InMemoryTransportPair {
 							return Mono.empty();
 						}))
 					.subscribe(ignored -> {
-					}, error -> this.exceptionHandler.accept(error));
+					}, error -> this.exceptionHandler.accept(error)));
 				return Mono.empty();
 			});
 		}
@@ -228,7 +261,9 @@ public final class InMemoryTransportPair {
 		 */
 		@Override
 		public Mono<Void> sendMessage(JSONRPCMessage message) {
-			return send(clientToAgent, message);
+			// The identity of the call, read when the send is subscribed, on the sending chain.
+			return Mono.deferContextual(
+					ctx -> send(clientToAgent, new Inbound(message, AcpIdentityContext.read(ctx).orElse(null))));
 		}
 
 		@Override
@@ -285,13 +320,16 @@ public final class InMemoryTransportPair {
 					return Mono.error(new IllegalStateException("Already started"));
 				}
 				this.handler = handler;
-				clientToAgent.asFlux()
-					.doOnNext(this::recordAnswer)
+				clientToAgent.subscribe(messages -> messages
+					.doOnNext(inbound -> recordAnswer(inbound.message()))
 					// Every message the client sent has been handed on: no answer can come now.
 					.doOnComplete(this::clientInputEnded)
-					.flatMap(message -> Mono.just(message)
+					.flatMap(inbound -> Mono.just(inbound.message())
 						.transform(handler)
 						.flatMap(response -> send(agentToClient, response))
+						// Each message is handled with its own sender's identity, which the
+						// delivery thread does not have.
+						.contextWrite(AcpIdentityContext.with(inbound.identity()))
 						// One message's failure (an answer after the end, for one) must not end
 						// the subscription for the rest.
 						.onErrorResume(error -> {
@@ -299,7 +337,7 @@ public final class InMemoryTransportPair {
 							return Mono.empty();
 						}))
 					.subscribe(ignored -> {
-					}, error -> this.exceptionHandler.accept(error));
+					}, error -> this.exceptionHandler.accept(error)));
 				return Mono.empty();
 			});
 		}

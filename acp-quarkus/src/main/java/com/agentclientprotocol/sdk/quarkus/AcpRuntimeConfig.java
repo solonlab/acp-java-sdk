@@ -54,9 +54,10 @@ public interface AcpRuntimeConfig {
 	 * The executor the agent's handler methods and the client's WebSocket and Streamable HTTP
 	 * transports run on, {@code quarkus.acp.handler-executor}:
 	 * <ul>
-	 * <li>{@code managed} (the default): Quarkus' {@code ManagedExecutor}, the worker pool, which
+	 * <li>{@code managed} (the default): a {@code ManagedExecutor} on Quarkus' worker pool, which
 	 * propagates the MicroProfile Context Propagation contexts of the submitting thread, as
-	 * Quarkus' own blocking work does.</li>
+	 * Quarkus' own blocking work does, except the transaction: a handler never joins its
+	 * caller's transaction.</li>
 	 * <li>{@code virtual}: on JDK 21 and later, Quarkus' virtual-thread executor
 	 * ({@code @VirtualThreads}), a virtual thread per handler call; before JDK 21, as
 	 * {@code managed}. It keeps the Vert.x context of the thread that submits the call, but
@@ -78,7 +79,7 @@ public interface AcpRuntimeConfig {
 		/** Quarkus' virtual-thread executor on JDK 21 and later, else as {@link #MANAGED}. */
 		VIRTUAL,
 
-		/** Quarkus' {@code ManagedExecutor}, its worker pool. */
+		/** A {@code ManagedExecutor} on Quarkus' worker pool that clears the transaction. */
 		MANAGED
 
 	}
@@ -93,6 +94,16 @@ public interface AcpRuntimeConfig {
 		 * @return the request timeout
 		 */
 		Optional<Duration> requestTimeout();
+
+		/**
+		 * How long the agent waits for the client to answer a request that waits for the user, a
+		 * permission request or an elicitation. A person may take minutes, while a file read
+		 * should fail fast, so this is separate from {@link #requestTimeout()}. Unset keeps the
+		 * SDK default, the request timeout; zero for no limit. Maps to
+		 * {@code AcpAgentSupport.Builder.userResponseTimeout}.
+		 * @return the user response timeout
+		 */
+		Optional<Duration> userResponseTimeout();
 
 		/**
 		 * How long a cancelled prompt may run before the SDK answers it {@code cancelled} itself:
@@ -261,6 +272,16 @@ public interface AcpRuntimeConfig {
 		 * @return the prompt timeout
 		 */
 		Optional<Duration> promptTimeout();
+
+		/**
+		 * How long the requests that set up a session ({@code session/new}, {@code session/load},
+		 * {@code session/resume}, {@code session/fork}) may wait for their answers instead of the
+		 * request timeout, for an agent slow to start a session, such as a CLI started through
+		 * {@code npx} for the first time. Unset (the default) for the request timeout; zero means
+		 * no limit. Maps to {@code AcpClient.AsyncSpec.sessionSetupTimeout}.
+		 * @return the session setup timeout
+		 */
+		Optional<Duration> sessionSetupTimeout();
 
 		/**
 		 * Returns the client transport's properties, {@code quarkus.acp.client.transport.*}.

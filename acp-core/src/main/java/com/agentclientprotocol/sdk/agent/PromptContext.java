@@ -5,6 +5,8 @@
 package com.agentclientprotocol.sdk.agent;
 
 import com.agentclientprotocol.sdk.capabilities.NegotiatedCapabilities;
+import com.agentclientprotocol.sdk.identity.AcpIdentity;
+import com.agentclientprotocol.sdk.spec.AcpCaller;
 import com.agentclientprotocol.sdk.spec.AcpSchema;
 import org.jspecify.annotations.Nullable;
 import reactor.core.publisher.Mono;
@@ -41,7 +43,8 @@ import reactor.core.publisher.Mono;
  * elicitation mode) fails with {@link com.agentclientprotocol.sdk.error.AcpCapabilityException}
  * without being sent; check {@link #getClientCapabilities()} first. An error answer fails the
  * {@code Mono} with {@link com.agentclientprotocol.sdk.spec.AcpError}, and no answer within the
- * agent's request timeout fails it with a {@link java.util.concurrent.TimeoutException} (the
+ * agent's request timeout (for a permission or elicitation request, its
+ * {@code userResponseTimeout} when set) fails it with a {@link java.util.concurrent.TimeoutException} (the
  * blocking {@link SyncPromptContext} throws an
  * {@link com.agentclientprotocol.sdk.error.AcpTimeoutException} wrapping it instead). When the
  * SDK cancels the handler (after the cancel grace period, or for a {@code $/cancel_request}), it
@@ -49,6 +52,17 @@ import reactor.core.publisher.Mono;
  * client is sent a {@code $/cancel_request} for each. Once the prompt has been answered, its
  * updates are dropped (see {@link #sendSessionUpdate}); its other calls are not checked against the
  * turn. Its methods may be called from several threads at once.
+ *
+ * <p><b>The turn's caller.</b> When the prompt request names its caller in {@code _meta} (an
+ * {@link com.agentclientprotocol.sdk.spec.AcpCaller}, read with
+ * {@code AcpCaller.fromMeta(request.meta())}), the requests of the turn that wait for a person
+ * carry that caller on to the client: every permission request ({@link #askPermission(String)},
+ * {@link #askChoice(String, String...)} and {@code client().requestPermission}) and every
+ * elicitation ({@code client().createElicitation}) gets it in its {@code _meta}, unless the request
+ * already has an entry under {@link com.agentclientprotocol.sdk.spec.AcpCaller#META_KEY}. The other
+ * requests (files, terminals, extension methods) are sent as given. The person who answers may be
+ * someone else: read the answerer from the response's own {@code _meta}
+ * ({@code AcpCaller.fromMeta(response.meta())}), which the SDK never fills in.
  *
  * <p>Implementations: the SDK supplies the context handlers receive; implement this interface only
  * for test doubles.
@@ -146,6 +160,31 @@ public interface PromptContext {
 	 * @return the session ID from the prompt request
 	 */
 	String getSessionId();
+
+	/**
+	 * Returns the caller of this turn: the person the prompt request names in its {@code _meta}
+	 * ({@code AcpCaller.fromMeta(request.meta())}), whom the turn's permission and elicitation
+	 * requests carry to the client. An agent that is itself the client of another agent passes it
+	 * on in the {@code _meta} of the prompt it sends there, as
+	 * {@link com.agentclientprotocol.sdk.forward.AcpForwarder} does.
+	 * @return the turn's caller, or {@code null} when the prompt request names none
+	 * @since 0.83.0
+	 */
+	@Nullable AcpCaller getCaller();
+
+	/**
+	 * Returns the user this turn is for, as the host's security authenticated them: in process, the
+	 * user of the application request that sent the prompt; over HTTP, the user of the request that
+	 * delivered it. It is not on the wire and not the declared {@link #getCaller() caller}. Use it to
+	 * choose per-user resources for the turn, such as the downstream client, credentials or
+	 * workspace of an agentic CLI, which the identity itself cannot enter. The interface's default
+	 * returns null.
+	 * @return the turn's identity, or {@code null} over stdio and for an unauthenticated request
+	 * @since 0.83.0
+	 */
+	default @Nullable AcpIdentity getIdentity() {
+		return null;
+	}
 
 	/**
 	 * Sends text to the client as an agent message chunk, the visible reply of this prompt's
